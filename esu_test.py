@@ -140,6 +140,190 @@ def vpp_bound(max_watts, load, turns):
     return 2 * CREST_MAX * math.sqrt(max_watts / load) * COIL_V_PER_A * turns
 
 
+KEYED_MIN_DIV = 0.25   # CH1 Vpp below this many divisions = no burst. Calibration knob. Measured on the
+                       # DSO2C50 at 50 V/div, pedal up: 1 code pp in a 4K frame, 2 codes in a 40K frame.
+                       # This is ~6 codes. A real CMC-V burst far below its expected power read 15 codes,
+                       # and it must reach the report as a FAIL, not get thrown away as "no burst".
+
+
+def looks_keyed(vpp, scale):
+    """Did this frame contain a burst? vpp and scale both as the scope sees them, so the answer
+    is about the range in use and holds at any setting, into any load, for any waveform."""
+    return vpp >= KEYED_MIN_DIV * scale
+
+
+DIRECT_TB = 2e-6       # s/div for a direct capture: 28 us window, ~8 cycles at 300 kHz, ~112 at 4 MHz
+DIRECT_TB_MAX = 2e-5   # slower than this cannot resolve a carrier (autoscale caps at the same value)
+
+
+def fast_timebase(scope):
+    """Put a direct capture on a timebase that resolves the carrier. Nothing else guarantees it:
+    envelope captures leave a ms/div window behind, and the scope keeps it across a Stop/restart.
+    At that rate 1 MHz is undersampled: every 1-2-5 rate divides it exactly, so the samples can
+    sit near one carrier phase, read far too low, and hand back an alias for a frequency.
+    A timebase already fast enough (autoscale's pick, or the tech's) is left alone."""
+    import time
+    was = float(scope.query(':TIMebase:SCALe?'))
+    if was <= DIRECT_TB_MAX:
+        return False
+    scope.write(f':TIMebase:SCALe {DIRECT_TB:g}')
+    time.sleep(0.3)
+    print(f"  (timebase was {was:g} s/div, too slow to resolve a carrier -- now {DIRECT_TB:g} s/div)")
+    return True
+
+
+LIVE_TB = 2e-4      # live view: 200 us/div = 1.25 MS/s, 3.2 ms record. Slower 1-2-5 rates divide exactly into
+                    # a 1 MHz carrier: on a CMC-V, 1 ms/div read 0.07 W where 2 us/div and this rate read 0.26 W.
+LIVE_TREND = 0.03   # a change under 3% is noise, not the knob
+
+
+def live_is_output(v, i, v_scale, i_scale, only=None):
+    """Real RF moves volts and amps together. Idle noise and CH1 pickup do not.
+    only='v' / 'i': one probe connected, so nothing to correlate with -- that channel alone
+    decides, on a higher bar (10 codes, idle noise is ~1-2) since there's no pickup check."""
+    import numpy as np
+    if only:
+        x, sc = (v, v_scale) if only == 'v' else (i, i_scale)
+        return np.ptp(x) / sc * CODES_PER_DIV >= 10
+    if min(np.ptp(v) / v_scale, np.ptp(i) / i_scale) * CODES_PER_DIV < 3:
+        return False
+    return abs(np.corrcoef(v, i)[0, 1]) > 0.5
+
+
+LIVE_RAIL_FRAC = 0.001   # >4 of 4000 samples at the ADC rail = clipped. Calibration knob.
+
+
+def live_edges(x, scale, offset):
+    """(bottom, top) of the trace in screen divisions from centre. +/-4 is the screen edge."""
+    import numpy as np
+    return (float(np.min(x)) + offset) / scale, (float(np.max(x)) + offset) / scale
+
+
+def live_center(x, scale, offset):
+    """New :OFFSet (volts) that puts the trace's midpoint at screen centre, or None if it is
+    already within half a division. Scope convention: shown = volts + offset."""
+    import numpy as np
+    mid = (float(np.max(x)) + float(np.min(x))) / 2
+    return None if abs(mid + offset) / scale < 0.5 else -mid
+
+
+def live_next_scale(peak, scale, railed=False):
+    """V/div for the next frame: peak near 3 of 8 divisions. Railed = true peak unknown, step up."""
+    codes = peak / scale * CODES_PER_DIV
+    if railed or codes >= ADC_RAIL:
+        return _snap125(scale * 2.5, 1e-3, 1e4)
+    if 25 <= codes <= 100:
+        return scale
+    return _snap125(peak / 3.0, 1e-3, 1e4)
+
+
+def live_trend(w, last):
+    if last is None:
+        return ''
+    if abs(w - last) <= LIVE_TREND * max(abs(last), 1e-3):
+        return 'same'
+    return 'UP' if w > last else 'DOWN'
+
+
+def live_band(w, band):
+    if not band:
+        return ''
+    return 'LOW' if w < band[0] else 'HIGH' if w > band[1] else 'OK'
+
+
+def live_setup(scope):
+    """Start sensitive (a weak output must still show); live_read ranges up from there."""
+    import time
+    st = {'vs': 5.0, 'is': 0.01, 'last': None}
+    scope.write(':TRIGger:SWEep AUTO')
+    scope.write(':ACQuire:POINts 4000')
+    scope.write(f':TIMebase:SCALe {LIVE_TB:g}')
+    for ch, key in ((1, 'vs'), (2, 'is')):
+        scope.write(f':CHANnel{ch}:OFFSet 0')
+        scope.write(f':CHANnel{ch}:SCALe {st[key]:g}')
+    time.sleep(0.6)
+    return st
+
+
+def live_read(scope, st, turns, band=None, only=None):
+    """One frame -> dict for the live view. Re-ranges for the next frame when it needs to."""
+    import numpy as np, time
+    ch, dt = capture(scope, acq='NORMal')
+    # Clipping is judged on RAW codes (offset included), not on the mean-removed trace: a trace
+    # pushed off-centre rails on ONE side while its mean-removed peak still looks fine.
+    offs = {c: float(scope.query(f':CHANnel{c}:OFFSet?')) for c in (1, 2)}
+    sc = {1: st['vs'], 2: st['is']}
+    # LIVE_RAIL_FRAC, not clip_warn's 0.5%: a spiky coag waveform rails on a handful of samples
+    rail = {c: clip_state(ch[c], sc[c], offs[c])[1] > LIVE_RAIL_FRAC for c in (1, 2)}
+    edge = {c: live_edges(ch[c], sc[c], offs[c]) for c in (1, 2)}
+    v, i = ch[1] - ch[1].mean(), ch[2] - ch[2].mean()
+    r = {'t': time.strftime('%H:%M:%S'), 'only': only,
+         'on': live_is_output(v, i, st['vs'], st['is'], only),
+         'vpp': float(np.ptp(v)), 'ipp': float(np.ptp(i)), 'vs': st['vs'], 'is': st['is']}
+    if not r['on']:
+        return r
+    amps = i / COIL_V_PER_A / turns
+    vrms, irms = float(np.sqrt(np.mean(v ** 2))), float(np.sqrt(np.mean(amps ** 2)))
+    w = float(np.mean(v * amps))
+    # The empty channel's pickup must not flag RAILED, steer its ranging, or drive the trend
+    if only == 'i':
+        v, w = 0 * v, irms
+    elif only == 'v':
+        i, w = 0 * i, vrms
+    railed = (rail[1] and only != 'i') or (rail[2] and only != 'v')
+    r.update(w=w, vrms=vrms, irms=irms, ohm=vrms / irms if irms else float('nan'), railed=railed,
+             trend=live_trend(w, st['last']), grade=live_band(w, band))
+    st['last'] = None if railed else w
+    used = [c for c in (1, 2) if not (only == 'i' and c == 1 or only == 'v' and c == 2)]
+    r['bounds'] = [f"CH{c} {side} {'CLIPPED' if rail[c] else 'off screen (still valid)'}"
+                   for c in used for side, d in zip(('BOTTOM', 'TOP'), edge[c]) if abs(d) > VDIV / 2]
+    # Centre each trace on its own midpoint, not on 0 V: a DC shift (e.g. a probe ground sitting
+    # below the ESU's reference) or an asymmetric coag waveform otherwise runs off ONE side.
+    for c in used:
+        want = live_center(ch[c], sc[c], offs[c])
+        if want is not None:
+            scope.write(f':CHANnel{c}:OFFSet {want:g}')
+    half = {c: float(np.ptp(ch[c])) / 2 for c in (1, 2)}     # peak about the centred midpoint
+    nv = st['vs'] if only == 'i' else live_next_scale(half[1], st['vs'], rail[1])
+    ni = st['is'] if only == 'v' else live_next_scale(half[2], st['is'], rail[2])
+    if (nv, ni) != (st['vs'], st['is']):
+        st['vs'], st['is'] = nv, ni
+        scope.write(f':CHANnel1:SCALe {nv:g}')
+        scope.write(f':CHANnel2:SCALe {ni:g}')
+        time.sleep(0.3)
+    return r
+
+
+def live_line(r):
+    """The one-line text form, shared by the CLI and the wizard's readout."""
+    if not r['on']:
+        return (f"{r['t']}  no output   (CH1 {r['vpp']:.3g} Vpp at {r['vs']:g} V/div, "
+                f"CH2 {r['ipp']:.3g} Vpp at {r['is']:g} V/div)")
+    if r.get('only'):    # one probe: W / ohm (and the other channel) would be garbage, so don't print them
+        val = f"{r['irms'] * 1e3:8.1f} mA rms" if r['only'] == 'i' else f"{r['vrms']:8.1f} Vrms"
+        return f"{r['t']}  OUTPUT  {val}  {r['trend']:5}{'RAILED, re-ranging' if r['railed'] else ''}" + live_bounds(r)
+
+    return (f"{r['t']}  OUTPUT  {r['w']:8.2f} W  {r['vrms']:7.1f} Vrms  {r['irms']:6.3f} A  "
+            f"{r['ohm']:6.0f} ohm  {r['trend']:5}{r['grade']:5}{'RAILED, re-ranging' if r['railed'] else ''}"
+            + live_bounds(r))
+
+
+def live_bounds(r):
+    return ('  !! ' + ', '.join(r['bounds'])) if r.get('bounds') else ''
+
+
+def plot_points(ws, width, height, band=None, pad=40):
+    """Watts history -> (y_max, [x0, y0, x1, y1, ...]) canvas coords, newest at the right edge.
+    None = no output, drawn at 0 W. y_max leaves 15% headroom over the data and the band."""
+    vals = [w or 0.0 for w in ws]
+    top = max(vals + [band[1] if band else 0.0, 1.0]) * 1.15
+    n = max(len(vals) - 1, 1)
+    xy = []
+    for k, w in enumerate(vals):
+        xy += [pad + (width - pad - 8) * k / n, height - pad - (height - 2 * pad) * w / top]
+    return top, xy
+
+
 def screen_pp(scale):
     """Peak-to-peak the 8-division screen spans at this V/div. The fire-detector's natural
     unit: "has the trace left the baseline" is a question about the range in use, not about
@@ -488,6 +672,18 @@ def drain(scope, deep=False):
         if old is not None:
             try: scope.timeout = old
             except Exception: pass
+
+
+def measure_on(scope):
+    """Turn the scope's measurement system on before the fire-detector polls it. With Measure
+    off, :MEASure:...:FREQuency? answers 0 even while the ESU is keyed, so nothing ever fires
+    (bench, 2026-11-05: the Run tab sat ARMED through real bursts until Measure was switched on
+    at the scope). ONCE, before polling starts: the desync warning on scope_meas is about
+    changing measure settings BETWEEN polls, and drain() drops anything the write left behind."""
+    import time
+    scope.write(':MEASure:ENABle ON')
+    time.sleep(0.5)
+    drain(scope)
 
 
 def scope_meas(scope, item, ch=1):
@@ -868,12 +1064,16 @@ def envelope_power(scope, args, repeats=3):
     Vf = chans[1] * PROBE_RATIO * args.vmult
     If = chans[2] / COIL_V_PER_A / args.turns
     m = metrics(Vf, If, args.load, dte)
-    if m['Vrms'] < 1.0:
-        # This replaces the fast-window hunt as the "was the pedal actually down?" test, and
-        # it is a much better one: 50 ms spans whole envelope periods, so a keyed ESU cannot
-        # read near zero here at any setting, and an unkeyed one cannot read anything else.
-        raise RuntimeError(f"nothing on CH1 across the whole {len(Vf) * dte * 1e3:.0f} ms "
-                           f"window (Vrms {m['Vrms']:.3g} V) -- the ESU was not keying")
+    # This replaces the fast-window hunt as the "was the pedal actually down?" test. It asks about
+    # Vpp, not Vrms: a low-duty or spiky waveform has plenty of swing and almost no rms, and a
+    # fixed volts limit means something different on every V/div. Read the scale AFTER the
+    # capture: the re-range above may have changed it, and the frame is in by now.
+    ch1_scale = float(scope.query(':CHANnel1:SCALe?'))
+    if not looks_keyed(m['Vpp'] / max(args.vmult, 1e-9), ch1_scale):
+        raise RuntimeError(f"CH1 swing too small across the whole {len(Vf) * dte * 1e3:.0f} ms "
+                           f"window: Vpp {m['Vpp']:.3g} V, under {KEYED_MIN_DIV:g} div at "
+                           f"{ch1_scale:g} V/div (Irms {m['Irms']:.3g} A, Vrms {m['Vrms']:.3g} V). "
+                           "Pedal up, or check the CH1 probe ratio and lead")
     n3 = len(Vf) // 3                                     # thirds replace the 3 repeats
     Ps = np.array([float(np.mean(Vf[i*n3:(i+1)*n3] * If[i*n3:(i+1)*n3])) for i in range(3)])
     spread = float(Ps.std() / abs(Ps.mean())) if Ps.mean() else float('nan')
@@ -1653,6 +1853,7 @@ def fire_loop(scope, args, stop=None, phase=None, force=None, retarget=None):
                     try: scope.write(f':ACQuire:POINts {depth_direct}')
                     except Exception: pass
                 autoscale(scope, cycles=args.cycles)
+            fast_timebase(scope)
             chans, dt = capture(scope, acq='NORMal', count=args.count)
             railed = clip_warn(scope, chans)
             V = chans[1] * PROBE_RATIO * args.vmult
@@ -1708,6 +1909,7 @@ def watch(args):
             try: restore[k] = scope.query(k).strip()
             except Exception: pass
         drain(scope)                             # drop any stale reply before :MEASure polling
+        measure_on(scope)
         scope.write(':TRIGger:SWEep AUTO')       # free-run, so the frame is always fresh
         if args.math:                            # opt-in diagnostic only
             scope.write(':MATH:OPERator MULTiply')
@@ -2323,6 +2525,7 @@ def wizard():
                 try: depth0 = scope.query(':ACQuire:POINts?').strip()
                 except Exception: depth0 = None
                 drain(scope)                     # drop any stale reply before :MEASure polling
+                measure_on(scope)
                 scope.write(':TRIGger:SWEep AUTO')
 
                 def aim():
@@ -2379,6 +2582,8 @@ def wizard():
             return
         if not S.rows:
             return messagebox.showerror("Start", "open or build a machine profile on tab 1 first")
+        if getattr(S, 'lthread', None) and S.lthread.is_alive():
+            return messagebox.showerror("Start", "the Live tab is using the scope — Stop it first")
         try:
             args = make_parser().parse_args([])      # every default, from the one place
             args.load = S.rows[0]['load_ohm']
@@ -2567,6 +2772,104 @@ def wizard():
     ttk.Button(cf, text="Write converted profile…", command=cwrite).pack(anchor='e', padx=8, pady=(0, 8))
     S.crefresh = crefresh
 
+    # ================= tab 4: live =================
+    # A plotter, not a test: watts over time while the tech turns the knob. Nothing is graded
+    # into the results. Same reading as `python esu_live.py`.
+    lf = ttk.Frame(nb); nb.add(lf, text=' 4. Live ')
+    S.lstop, S.lthread, S.lw = True, None, []
+    lbar = ttk.Frame(lf); lbar.pack(fill='x', padx=8, pady=8)
+    ttk.Label(lbar, text="Band (W, optional)  min").pack(side='left')
+    l_lo = ttk.Entry(lbar, width=7); l_lo.pack(side='left', padx=4)
+    ttk.Label(lbar, text="max").pack(side='left')
+    l_hi = ttk.Entry(lbar, width=7); l_hi.pack(side='left', padx=4)
+    ttk.Label(lbar, text="   Coil turns come from tab 2.   ~3 s per reading.").pack(side='left')
+    l_txt = tk.Label(lf, text="press Start, then key the ESU", font=("", 30, "bold"), fg='#4a4a4a')
+    l_txt.pack(pady=(4, 0))
+    l_sub = tk.Label(lf, text="", font=("", 13)); l_sub.pack()
+    LW, LH = 960, 440
+    l_cv = tk.Canvas(lf, width=LW, height=LH, bg='#101418', highlightthickness=0)
+    l_cv.pack(padx=8, pady=8)
+
+    def lband():
+        try:
+            lo, hi = float(l_lo.get()), float(l_hi.get())
+            return (min(lo, hi), max(lo, hi))
+        except ValueError:
+            return None
+
+    def ldraw():
+        band = lband()
+        top, xy = plot_points(S.lw, LW, LH, band)
+        l_cv.delete('all')
+        for k in range(6):                                   # gridlines, 0 .. top
+            y = LH - 40 - (LH - 80) * k / 5
+            l_cv.create_line(40, y, LW - 8, y, fill='#2a3038')
+            l_cv.create_text(34, y, text=f"{top * k / 5:.3g}", fill='#8a96a3', anchor='e')
+        l_cv.create_text(40, 14, text="W", fill='#8a96a3', anchor='w')
+        for b in (band or ()):
+            y = LH - 40 - (LH - 80) * b / top
+            l_cv.create_line(40, y, LW - 8, y, fill='#3fb950', dash=(6, 4))
+        if len(xy) >= 4:
+            l_cv.create_line(*xy, fill='#ffd24a', width=2)
+        if xy:
+            l_cv.create_oval(xy[-2] - 4, xy[-1] - 4, xy[-2] + 4, xy[-1] + 4, fill='#ffd24a', outline='')
+
+    def lshow(r):
+        S.lw = (S.lw + [r['w'] if r['on'] else None])[-120:]    # ~6 minutes at ~3 s a reading
+        if r['on']:
+            arrow = {'UP': '▲ ', 'DOWN': '▼ ', 'same': '= '}.get(r['trend'], '')
+            col = {'LOW': '#c0392b', 'HIGH': '#c0392b', 'OK': '#12802f'}.get(r['grade'], '#0b4f9e')
+            l_txt.configure(text=f"{arrow}{r['w']:.2f} W   {r['grade']}", fg=col)
+            l_sub.configure(text=f"{r['vrms']:.1f} Vrms   {r['irms']:.3f} A   {r['ohm']:.0f} Ω"
+                                 + ("   RAILED, re-ranging" if r['railed'] else ""))
+        else:
+            l_txt.configure(text="no output", fg='#4a4a4a')
+            l_sub.configure(text=f"CH1 {r['vpp']:.3g} Vpp at {r['vs']:g} V/div   "
+                                 f"CH2 {r['ipp']:.3g} Vpp at {r['is']:g} V/div")
+        ldraw()
+
+    def lworker(turns):
+        scope = None
+        try:
+            scope = connect(None)
+            st = live_setup(scope)
+            while not S.lstop:
+                S.q.put(('live', live_read(scope, st, turns, S.lb)))
+        except Exception as exc:
+            S.q.put(('liveerr', f"{type(exc).__name__}: {exc}"))
+        finally:
+            with contextlib.suppress(Exception):
+                scope.close()
+            S.q.put(('livedone',))
+
+    def lstart():
+        if S.thread and S.thread.is_alive():
+            return messagebox.showerror("Live", "the Run tab is using the scope — Stop it first")
+        if S.lthread and S.lthread.is_alive():
+            return
+        try:
+            turns = int(fields['turns'].get() or 3)
+        except ValueError:
+            return messagebox.showerror("Live", "coil turns on tab 2 must be a number")
+        S.lstop, S.lw, S.lb = False, [], lband()
+        l_start.state(['disabled']); l_stop.state(['!disabled'])
+        l_txt.configure(text="connecting…", fg='#4a4a4a')
+        S.lthread = threading.Thread(target=lworker, args=(turns,), daemon=True)
+        S.lthread.start()
+
+    def lstop():
+        S.lstop = True
+        l_txt.configure(text="stopping…", fg='#4a4a4a')
+
+    for w_ in (l_lo, l_hi):
+        w_.bind('<KeyRelease>', lambda e: (setattr(S, 'lb', lband()), ldraw()))
+    lbtn = ttk.Frame(lf); lbtn.pack(fill='x', padx=8, pady=(0, 8))
+    l_start = ttk.Button(lbtn, text="Start live view", command=lstart); l_start.pack(side='left')
+    l_stop = ttk.Button(lbtn, text="Stop", command=lstop); l_stop.pack(side='left', padx=6)
+    l_stop.state(['disabled'])
+    S.lb = None
+    ldraw()
+
     def pump():
         try:
             while True:
@@ -2574,6 +2877,11 @@ def wizard():
                 if msg[0] == 'log': log(msg[1])
                 elif msg[0] == 'sync': rsync()
                 elif msg[0] == 'phase': setphase(msg[1])
+                elif msg[0] == 'live': lshow(msg[1])
+                elif msg[0] == 'liveerr': messagebox.showerror("Live", msg[1])
+                elif msg[0] == 'livedone':
+                    l_start.state(['!disabled']); l_stop.state(['disabled'])
+                    l_txt.configure(text="stopped", fg='#4a4a4a')
                 elif msg[0] == 'done':
                     b_start.state(['!disabled']); b_stop.state(['disabled'])
                     setphase('idle'); log("— stopped —")
@@ -2809,6 +3117,50 @@ def demo():
     assert expected_w(B, 'fulg', 4) == 21.0 and expected_w(B, 'FULG', '5') == 26.0
     assert expected_w(B, 'fulg', 9) == 0.0 and expected_w(B, 'cut', 4) == 0.0
     assert expected_w(B, 'fulg', '?') == 0.0 and expected_w({}, 'fulg', 4) == 0.0
+    # ---- a direct capture must not inherit an envelope's slow timebase ----
+    class _TB:
+        def __init__(self, s): self.s, self.wrote = s, []
+        def query(self, q): return str(self.s)
+        def write(self, c): self.wrote.append(c)
+    _t = _TB(5e-3)
+    assert fast_timebase(_t) and _t.wrote == [f':TIMebase:SCALe {DIRECT_TB:g}'], _t.wrote
+    _t = _TB(1e-6)
+    assert not fast_timebase(_t) and not _t.wrote, _t.wrote    # already fast: leave it alone
+    # ---- live view: what counts as output, ranging, trend, band, graph coords ----
+    _t = np.arange(4000) * 8e-7
+    _rf = np.sin(2 * np.pi * 1e6 * _t + 0.1)
+    _n = np.random.default_rng(1)
+    assert live_is_output(15 * _rf, 0.01 * _rf, 50, 0.05)                         # the weak CMC-V burst
+    assert not live_is_output(_n.normal(0, 1, 4000), _n.normal(0, 1e-3, 4000), 50, 0.05)   # idle
+    assert not live_is_output(50 * _rf, _n.normal(0, 1e-3, 4000), 50, 0.05)       # CH1 pickup, no current
+    with np.errstate(all='ignore'):
+        assert not live_is_output(50 * _rf, 0 * _rf, 50, 0.05)                    # flat CH2: no crash
+    assert live_is_output(_n.normal(0, 1e-3, 4000), 0.06 * _rf, 50, 0.05, 'i')    # CT only: 218 mA-ish
+    assert not live_is_output(_n.normal(0, 1, 4000), _n.normal(0, 1e-3, 4000), 50, 0.05, 'i')   # CT only, idle
+    assert live_is_output(50 * _rf, _n.normal(0, 1e-3, 4000), 50, 0.05, 'v')       # HV probe only
+    assert not live_is_output(_n.normal(0, 1, 4000), 0.06 * _rf, 50, 0.05, 'v')     # HV probe only, idle
+    _sk = 2 * np.sin(np.linspace(0, 20 * np.pi, 4000)) - 1.5                                         # sits low: bottom at -3.5 V
+    assert live_edges(_sk, 1.0, 0.0) == (np.min(_sk), np.max(_sk))
+    assert abs(live_center(_sk, 1.0, 0.0) - 1.5) < 1e-3         # offset +1.5 V lifts it to centre
+    assert live_center(_sk, 1.0, 1.5) is None                    # already centred: leave it
+    assert live_center(_rf, 1.0, 0.0) is None
+    assert live_next_scale(400, 5) > 5 and live_next_scale(0.5, 50) < 50
+    assert live_next_scale(150, 50) == 50 and live_next_scale(127 / 25 * 50, 50) == 200
+    assert live_trend(5, None) == '' and live_trend(6, 5) == 'UP' and live_trend(4, 5) == 'DOWN'
+    assert live_trend(5.05, 5) == 'same'
+    assert live_band(5, (16, 24)) == 'LOW' and live_band(20, (16, 24)) == 'OK' and live_band(30, (16, 24)) == 'HIGH'
+    _top, _xy = plot_points([None, 2.0, 4.0], 960, 440, (16, 24))
+    assert abs(_top - 24 * 1.15) < 1e-9 and len(_xy) == 6 and _xy[1] == 400       # None plots at 0 W
+    assert _xy[-2] == 952 and _xy[-1] < _xy[3] < _xy[1]                           # newest at the right
+    assert plot_points([], 960, 440)[1] == []
+    # ---- keyed check: swing on the screen, not rms. A spiky burst counts, idle noise does not ----
+    _rng, _s = np.random.default_rng(7), 5.0                   # 5 V/div: 1 code = 0.2 V
+    _idle = np.round(_rng.normal(0, 0.5, 40000)) * _s / CODES_PER_DIV     # bench idle: ~0.5 code rms
+    assert not looks_keyed(np.ptp(_idle), _s), np.ptp(_idle)
+    assert looks_keyed(15 * _s / CODES_PER_DIV, _s)            # the low CMC-V burst must be kept
+    _spiky = _idle.copy(); _spiky[::400] += 2 * _s             # 1% duty, 2 div spikes
+    assert np.sqrt(np.mean((_spiky - _spiky.mean()) ** 2)) < 1.5 and looks_keyed(np.ptp(_spiky), _s)
+    assert looks_keyed(np.ptp(_spiky), 1.0) and not looks_keyed(np.ptp(_spiky), 50.0)  # scales with range
     # ---- a bare number in the reply queue is a stray measurement, never an identity ----
     # "1.316e+03" is a FREQuency reply that answered *IDN?. The first version of this test
     # asked `any(c.isalpha())` and passed it, because 'e' is a letter.
