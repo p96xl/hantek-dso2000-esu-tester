@@ -177,19 +177,6 @@ LIVE_TB = 2e-4      # live view: 200 us/div = 1.25 MS/s, 3.2 ms record. Slower 1
 LIVE_TREND = 0.03   # a change under 3% is noise, not the knob
 
 
-def live_is_output(v, i, v_scale, i_scale, only=None):
-    """Real RF moves volts and amps together. Idle noise and CH1 pickup do not.
-    only='v' / 'i': one probe connected, so nothing to correlate with -- that channel alone
-    decides, on a higher bar (10 codes, idle noise is ~1-2) since there's no pickup check."""
-    import numpy as np
-    if only:
-        x, sc = (v, v_scale) if only == 'v' else (i, i_scale)
-        return np.ptp(x) / sc * CODES_PER_DIV >= 10
-    if min(np.ptp(v) / v_scale, np.ptp(i) / i_scale) * CODES_PER_DIV < 3:
-        return False
-    return abs(np.corrcoef(v, i)[0, 1]) > 0.5
-
-
 LIVE_RAIL_FRAC = 0.001   # >4 of 4000 samples at the ADC rail = clipped. Calibration knob.
 
 
@@ -207,14 +194,20 @@ def live_center(x, scale, offset):
     return None if abs(mid + offset) / scale < 0.5 else -mid
 
 
-def live_next_scale(peak, scale, railed=False):
-    """V/div for the next frame: peak near 3 of 8 divisions. Railed = true peak unknown, step up."""
+def live_next_scale(peak, scale, railed=False, lo=1e-3, off=False):
+    """V/div for the next frame: peak near 3 of 8 divisions. Railed = true peak unknown, step up.
+    lo = the finest V/div allowed. Without it, ranging on noise zooms in until the noise itself
+    spans enough codes to look like a signal, and the view locks onto it.
+    off = the trace left the screen: one 1-2-5 notch coarser. Only coming back under 1 div
+    (25 codes) steps it finer again, so the gap between the two stops it bouncing."""
     codes = peak / scale * CODES_PER_DIV
     if railed or codes >= ADC_RAIL:
-        return _snap125(scale * 2.5, 1e-3, 1e4)
+        return _snap125(scale * 2.5, lo, 1e4)
+    if off:
+        return _snap125(scale * 1.5, lo, 1e4)
     if 25 <= codes <= 100:
-        return scale
-    return _snap125(peak / 3.0, 1e-3, 1e4)
+        return max(scale, lo)
+    return _snap125(peak / 3.0, lo, 1e4)
 
 
 def live_trend(w, last):
@@ -231,66 +224,109 @@ def live_band(w, band):
     return 'LOW' if w < band[0] else 'HIGH' if w > band[1] else 'OK'
 
 
+# Finest V/div the live view will ever use, and where it starts. Idle noise at these reads well
+# under LIVE_MIN_CODES, so "no output" stays no output. CH1 = HV probe volts (after the scope's
+# probe ratio), CH2 = Pearson volts (0.01 V/div = 33 mA/div at 3 turns). Calibration knobs.
+LIVE_FLOOR = {1: 5.0, 2: 0.01}
+
+
 def live_setup(scope):
-    """Start sensitive (a weak output must still show); live_read ranges up from there."""
+    """Start at the floor (a weak output must still show); live_read ranges up from there."""
     import time
-    st = {'vs': 5.0, 'is': 0.01, 'last': None}
-    scope.write(':TRIGger:SWEep AUTO')
+    st = {'vs': LIVE_FLOOR[1], 'is': LIVE_FLOOR[2], 'last': None, 'ask': {}, 'trig': None}
+    scope.write(':TRIGger:SWEep AUTO')     # AUTO, not NORMal: an idle frame must still acquire
+    scope.write(':TRIGger:MODe EDGE')
     scope.write(':ACQuire:POINts 4000')
     scope.write(f':TIMebase:SCALe {LIVE_TB:g}')
     for ch, key in ((1, 'vs'), (2, 'is')):
         scope.write(f':CHANnel{ch}:OFFSet 0')
         scope.write(f':CHANnel{ch}:SCALe {st[key]:g}')
+        st['ask'][ch] = (st[key], 0.0)
     time.sleep(0.6)
     return st
 
 
-def live_read(scope, st, turns, band=None, only=None):
-    """One frame -> dict for the live view. Re-ranges for the next frame when it needs to."""
+LIVE_MIN_CODES = 6    # rms in ADC codes that counts as signal. Idle noise is ~2 codes rms. Calibration knob.
+
+
+def live_has(x, scale):
+    """Signal on this channel? Judged from the frame already captured -- the scope's own
+    FREQuency counter answers the same question but costs ~1 s per query on fw 1.0.8.
+    RMS, not peak-to-peak: over 4000 samples noise peaks reach ~7x its rms, so 2 codes rms of
+    pure noise spans ~14 codes p-p and would pass any p-p test set low enough to catch a burst."""
+    import numpy as np
+    return float(np.std(x)) / scale * CODES_PER_DIV >= LIVE_MIN_CODES
+
+
+def live_clamped(ask, got, scale):
+    """Scope refused what we asked: V/div off by >1%, or OFFSet off by >0.2 div (range limit)."""
+    out = []
+    if abs(got[0] - ask[0]) > 0.01 * ask[0]:
+        out.append(f"V/div clamped at {got[0]:g} (asked {ask[0]:g})")
+    if abs(got[1] - ask[1]) > 0.2 * scale:
+        out.append(f"offset clamped at {got[1]:g} V (asked {ask[1]:g})")
+    return out
+
+
+def live_read(scope, st, turns, band=None):
+    """One frame -> dict for the live view. Re-ranges and re-triggers for the next frame.
+    One capture, no other queries: the scale/offset come back from capture() itself."""
     import numpy as np, time
-    ch, dt = capture(scope, acq='NORMal')
+    got = {}
+    ch, dt = capture(scope, acq='NORMal', cal_out=got)
+    # The scope's own scale/offset, not what we asked for: it clamps both at its range limits,
+    # and judging clipping against a V/div it never applied would be wrong.
+    sc, offs = {c: got[c][0] for c in got}, {c: got[c][1] for c in got}
+    st['vs'], st['is'] = sc[1], sc[2]
     # Clipping is judged on RAW codes (offset included), not on the mean-removed trace: a trace
     # pushed off-centre rails on ONE side while its mean-removed peak still looks fine.
-    offs = {c: float(scope.query(f':CHANnel{c}:OFFSet?')) for c in (1, 2)}
-    sc = {1: st['vs'], 2: st['is']}
     # LIVE_RAIL_FRAC, not clip_warn's 0.5%: a spiky coag waveform rails on a handful of samples
     rail = {c: clip_state(ch[c], sc[c], offs[c])[1] > LIVE_RAIL_FRAC for c in (1, 2)}
     edge = {c: live_edges(ch[c], sc[c], offs[c]) for c in (1, 2)}
+    has = {c: live_has(ch[c], sc[c]) for c in (1, 2)}
+    # Mean removed: the reading is about the RF, not where its ground sits. A probe ground below
+    # the ESU's reference shifts every sample by the same DC, and that must not count as power.
     v, i = ch[1] - ch[1].mean(), ch[2] - ch[2].mean()
-    r = {'t': time.strftime('%H:%M:%S'), 'only': only,
-         'on': live_is_output(v, i, st['vs'], st['is'], only),
-         'vpp': float(np.ptp(v)), 'ipp': float(np.ptp(i)), 'vs': st['vs'], 'is': st['is']}
-    if not r['on']:
-        return r
-    amps = i / COIL_V_PER_A / turns
-    vrms, irms = float(np.sqrt(np.mean(v ** 2))), float(np.sqrt(np.mean(amps ** 2)))
-    w = float(np.mean(v * amps))
-    # The empty channel's pickup must not flag RAILED, steer its ranging, or drive the trend
-    if only == 'i':
-        v, w = 0 * v, irms
-    elif only == 'v':
-        i, w = 0 * i, vrms
-    railed = (rail[1] and only != 'i') or (rail[2] and only != 'v')
-    r.update(w=w, vrms=vrms, irms=irms, ohm=vrms / irms if irms else float('nan'), railed=railed,
-             trend=live_trend(w, st['last']), grade=live_band(w, band))
-    st['last'] = None if railed else w
-    used = [c for c in (1, 2) if not (only == 'i' and c == 1 or only == 'v' and c == 2)]
-    r['bounds'] = [f"CH{c} {side} {'CLIPPED' if rail[c] else 'off screen (still valid)'}"
-                   for c in used for side, d in zip(('BOTTOM', 'TOP'), edge[c]) if abs(d) > VDIV / 2]
+    r = {'t': time.strftime('%H:%M:%S'), 'on': has[1] or has[2],
+         'vpp': float(np.ptp(v)), 'ipp': float(np.ptp(i)), 'vs': sc[1], 'is': sc[2],
+         'bounds': [f"CH{c} {m}" for c in (1, 2) for m in live_clamped(st['ask'][c], got[c], sc[c])]}
+    if r['on']:
+        amps = i / COIL_V_PER_A / turns
+        vrms, irms = float(np.sqrt(np.mean(v ** 2))), float(np.sqrt(np.mean(amps ** 2)))
+        w = float(np.mean(v * amps))
+        railed = rail[1] or rail[2]
+        # Ohms only when BOTH channels carry signal: V over a CH2 that is just noise (~2 mA) is
+        # hundreds of kilohms of nothing. Open output, or the lead isn't through the Pearson.
+        r.update(w=w, vrms=vrms, irms=irms, ohm=vrms / irms if has[1] and has[2] else float('nan'), railed=railed,
+                 trend=live_trend(w, st['last']), grade=live_band(w, band))
+        st['last'] = None if railed else w
+        r['bounds'] += [f"CH{c} {side} {'CLIPPED' if rail[c] else 'off screen (still valid)'}"
+                        for c in (1, 2) for side, d in zip(('BOTTOM', 'TOP'), edge[c]) if abs(d) > VDIV / 2]
+        r['bounds'] += [m for c, m in ((1, 'CH1 no voltage'), (2, 'CH2 no current: open load, or lead not through the Pearson?'))
+                        if not has[c]]
+        # Trigger on whichever channel carries a signal (CH1 first), at that trace's own midpoint:
+        # a level of 0 V misses a waveform whose ground reference has pulled it all below zero.
+        # Rewritten only when the source changes or the level drifts half a division.
+        t = 1 if has[1] else 2
+        mid = (float(np.max(ch[t])) + float(np.min(ch[t]))) / 2
+        if not st['trig'] or st['trig'][0] != t or abs(st['trig'][1] - mid) > 0.5 * sc[t]:
+            scope.write(f':TRIGger:EDGe:SOURce CHANnel{t}')
+            scope.write(f':TRIGger:EDGe:LEVel {mid:g}')
+            st['trig'] = (t, mid)
+    # Range and centre only on a real signal: doing it on idle noise is the zoom-in feedback loop.
     # Centre each trace on its own midpoint, not on 0 V: a DC shift (e.g. a probe ground sitting
     # below the ESU's reference) or an asymmetric coag waveform otherwise runs off ONE side.
-    for c in used:
+    for c in (1, 2):
+        if not (has[c] or rail[c]):
+            continue
         want = live_center(ch[c], sc[c], offs[c])
+        ns = live_next_scale(float(np.ptp(ch[c])) / 2, sc[c], rail[c], LIVE_FLOOR[c],
+                             any(abs(d) > VDIV / 2 for d in edge[c]))
         if want is not None:
             scope.write(f':CHANnel{c}:OFFSet {want:g}')
-    half = {c: float(np.ptp(ch[c])) / 2 for c in (1, 2)}     # peak about the centred midpoint
-    nv = st['vs'] if only == 'i' else live_next_scale(half[1], st['vs'], rail[1])
-    ni = st['is'] if only == 'v' else live_next_scale(half[2], st['is'], rail[2])
-    if (nv, ni) != (st['vs'], st['is']):
-        st['vs'], st['is'] = nv, ni
-        scope.write(f':CHANnel1:SCALe {nv:g}')
-        scope.write(f':CHANnel2:SCALe {ni:g}')
-        time.sleep(0.3)
+        if ns != sc[c]:
+            scope.write(f':CHANnel{c}:SCALe {ns:g}')
+        st['ask'][c] = (ns, offs[c] if want is None else want)
     return r
 
 
@@ -298,13 +334,9 @@ def live_line(r):
     """The one-line text form, shared by the CLI and the wizard's readout."""
     if not r['on']:
         return (f"{r['t']}  no output   (CH1 {r['vpp']:.3g} Vpp at {r['vs']:g} V/div, "
-                f"CH2 {r['ipp']:.3g} Vpp at {r['is']:g} V/div)")
-    if r.get('only'):    # one probe: W / ohm (and the other channel) would be garbage, so don't print them
-        val = f"{r['irms'] * 1e3:8.1f} mA rms" if r['only'] == 'i' else f"{r['vrms']:8.1f} Vrms"
-        return f"{r['t']}  OUTPUT  {val}  {r['trend']:5}{'RAILED, re-ranging' if r['railed'] else ''}" + live_bounds(r)
-
+                f"CH2 {r['ipp']:.3g} Vpp at {r['is']:g} V/div)" + live_bounds(r))
     return (f"{r['t']}  OUTPUT  {r['w']:8.2f} W  {r['vrms']:7.1f} Vrms  {r['irms']:6.3f} A  "
-            f"{r['ohm']:6.0f} ohm  {r['trend']:5}{r['grade']:5}{'RAILED, re-ranging' if r['railed'] else ''}"
+            f"{'--' if r['ohm'] != r['ohm'] else f"{r['ohm']:.0f}":>6} ohm  {r['trend']:5}{r['grade']:5}{'RAILED, re-ranging' if r['railed'] else ''}"
             + live_bounds(r))
 
 
@@ -512,7 +544,7 @@ def connect(resource=None):
     return scope
 
 
-def capture(scope, acq='HRESolution', count=64, bwlimit=True, fresh=True):
+def capture(scope, acq='HRESolution', count=64, bwlimit=True, fresh=True, cal_out=None):
     """Return {phys_ch: np.array(volts)}, and seconds/sample.
     acq: NORMal | AVERage | PEAK | HRESolution (HRES = oversample-average, best for noise on a single frame).
     bwlimit: enable the channel 20MHz limit (cuts noise; Pearson caps at 20MHz anyway).
@@ -540,6 +572,8 @@ def capture(scope, acq='HRESolution', count=64, bwlimit=True, fresh=True):
                       float(scope.query(f':CHANnel{c}:OFFSet?')))
         except Exception:
             pass
+    if cal_out is not None:
+        cal_out.update(cal)                     # live view reuses these instead of re-querying
     drain(scope)                                # nothing text-shaped pending before we go binary
     buf = bytearray()
     total, meta, guard, retries, restarts = None, None, 0, 0, 0
@@ -3130,21 +3164,21 @@ def demo():
     _t = np.arange(4000) * 8e-7
     _rf = np.sin(2 * np.pi * 1e6 * _t + 0.1)
     _n = np.random.default_rng(1)
-    assert live_is_output(15 * _rf, 0.01 * _rf, 50, 0.05)                         # the weak CMC-V burst
-    assert not live_is_output(_n.normal(0, 1, 4000), _n.normal(0, 1e-3, 4000), 50, 0.05)   # idle
-    assert not live_is_output(50 * _rf, _n.normal(0, 1e-3, 4000), 50, 0.05)       # CH1 pickup, no current
-    with np.errstate(all='ignore'):
-        assert not live_is_output(50 * _rf, 0 * _rf, 50, 0.05)                    # flat CH2: no crash
-    assert live_is_output(_n.normal(0, 1e-3, 4000), 0.06 * _rf, 50, 0.05, 'i')    # CT only: 218 mA-ish
-    assert not live_is_output(_n.normal(0, 1, 4000), _n.normal(0, 1e-3, 4000), 50, 0.05, 'i')   # CT only, idle
-    assert live_is_output(50 * _rf, _n.normal(0, 1e-3, 4000), 50, 0.05, 'v')       # HV probe only
-    assert not live_is_output(_n.normal(0, 1, 4000), 0.06 * _rf, 50, 0.05, 'v')     # HV probe only, idle
+    assert live_has(0.06 * _rf, 0.05) and live_has(15 * _rf, 5)        # CT burst / weak CMC-V burst
+    assert not live_has(_n.normal(0, 0.4, 4000), 5)                   # idle noise ~2 codes rms
+    assert live_clamped((20, -30), (20, -30.5), 20) == []             # readback rounding is not a clamp
+    assert len(live_clamped((1e4, 0), (10, 0), 10)) == 1              # scope capped the V/div
+    assert 'offset' in live_clamped((5, -400), (5, -40), 5)[0]        # offset hit its range limit
     _sk = 2 * np.sin(np.linspace(0, 20 * np.pi, 4000)) - 1.5                                         # sits low: bottom at -3.5 V
     assert live_edges(_sk, 1.0, 0.0) == (np.min(_sk), np.max(_sk))
     assert abs(live_center(_sk, 1.0, 0.0) - 1.5) < 1e-3         # offset +1.5 V lifts it to centre
     assert live_center(_sk, 1.0, 1.5) is None                    # already centred: leave it
     assert live_center(_rf, 1.0, 0.0) is None
     assert live_next_scale(400, 5) > 5 and live_next_scale(0.5, 50) < 50
+    assert live_next_scale(90 / 25 * 20, 20, off=True) == 50 and live_next_scale(40 / 25 * 50, 50) == 50   # notch up, then stays
+    assert live_next_scale(1e-3, 5, lo=5) == 5 and live_next_scale(0.5, 50, lo=5) == 5   # floor holds
+    # the loop: idle noise at the floor must not read as signal, or ranging chases it forever
+    assert not live_has(_n.normal(0, 0.4, 4000), LIVE_FLOOR[1]) and not live_has(_n.normal(0, 8e-4, 4000), LIVE_FLOOR[2])
     assert live_next_scale(150, 50) == 50 and live_next_scale(127 / 25 * 50, 50) == 200
     assert live_trend(5, None) == '' and live_trend(6, 5) == 'UP' and live_trend(4, 5) == 'DOWN'
     assert live_trend(5.05, 5) == 'same'
