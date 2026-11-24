@@ -330,6 +330,35 @@ def live_read(scope, st, turns, band=None):
     return r
 
 
+def live_read_6022(sc, st, turns, band=None):
+    """live_read() for the Hantek 6022BE (an esu_meter.Scope): same dict, so the Live tab and
+    live_line() cannot tell the scopes apart. Ranges step on every frame, like the DSO path."""
+    import numpy as np, time
+    import esu_meter as em
+    g, hv = st['g'], st.get('probe', HV_PROBE_6022)
+    g1, g2 = g[1], g[2]
+    r1, r2, fs = sc.grab(2, g1, g2)
+    s1 = em.chan_stats(r1, sc.volts(r1, g1, 1) * hv, fs)
+    s2 = em.chan_stats(r2, sc.volts(r2, g2, 2) / COIL_V_PER_A / turns, fs)
+    g[1], g[2] = em.next_gain(g1, s1), em.next_gain(g2, s2)
+    # 'vs'/'is' = the range as an 8-division V/div, so the idle line reads like the DSO's
+    r = {'t': time.strftime('%H:%M:%S'), 'on': s1['keyed'] or s2['keyed'],
+         'vpp': s1['pp'], 'ipp': s2['pp'] * COIL_V_PER_A * turns,
+         'vs': 1.25 / g1 * hv, 'is': 1.25 / g2, 'bounds': []}
+    if r['on']:
+        v, a = s1['v'], s2['v']
+        w, railed = float(np.mean(v * a)), s1['clipped'] or s2['clipped']
+        r.update(w=w, vrms=s1['rms'], irms=s2['rms'], railed=railed,
+                 ohm=s1['rms'] / s2['rms'] if s1['keyed'] and s2['keyed'] and s2['rms'] else float('nan'),
+                 trend=live_trend(w, st['last']), grade=live_band(w, band))
+        st['last'] = None if railed else w
+        r['bounds'] += [f"CH{c} CLIPPED" for c, s in ((1, s1), (2, s2)) if s['clipped']]
+        r['bounds'] += [m for s, m in ((s1, 'CH1 no voltage'),
+                                       (s2, 'CH2 no current: open load, or lead not through the Pearson?'))
+                        if not s['keyed']]
+    return r
+
+
 def live_line(r):
     """The one-line text form, shared by the CLI and the wizard's readout."""
     if not r['on']:
@@ -763,6 +792,13 @@ def metrics(V, I, R, dt, freq=None):
     # and mean(v*i) is the number the wizard grades on.
     vdc, idc = float(np.mean(V)), float(np.mean(I))
     V = V - vdc; I = I - idc
+    # A resistive load cannot hand power back. V and I more than 120 deg apart means one channel is
+    # upside down -- the Pearson clamped the other way round, or probe tip/ground swapped (2026-11-24,
+    # CMC-V coag 10: -1.2 W at 171.6 deg, V/I still exactly 50 ohm). Flip I, keep the flag so the log
+    # says so: the magnitude is right, the hookup is not.
+    inverted = float(np.mean(V * I)) < -0.5 * float(np.sqrt(np.mean(V ** 2) * np.mean(I ** 2)))
+    if inverted:
+        I = -I
     Vrms = float(np.sqrt(np.mean(V**2))); Irms = float(np.sqrt(np.mean(I**2)))
     Vpk = float(np.max(np.abs(V)))
     return {
@@ -780,6 +816,7 @@ def metrics(V, I, R, dt, freq=None):
         'BurstSpread': burst_spread(V),
         # kept so a suspicious reading can be traced back to its baseline, not re-argued
         'Vdc': vdc, 'Idc': idc, 'P_dc_removed': vdc * idc,
+        'I_inverted': inverted,
     }
 
 
@@ -833,6 +870,12 @@ def warn_modulated(m):
               "See README 'Modulated modes'.")
         return True
     return False
+
+
+def warn_inverted(m):
+    if m.get('I_inverted'):
+        print("  !! current was UPSIDE DOWN against voltage (V-I ~180 deg): the Pearson is on backwards, or the\n"
+              "     probe tip/ground are swapped. Sign corrected -- the watts are right, but fix the hookup.")
 
 
 def warn_disagree(m, R):
@@ -1904,6 +1947,7 @@ def fire_loop(scope, args, stop=None, phase=None, force=None, retarget=None):
         if args.math:
             print(f"  scope MATH VAVG={scope_meas(scope, 'VAVG', 'MATH')}  (diagnostic; proven dead on fw 1.0.8)")
         warn_modulated(m)
+        warn_inverted(m)
         warn_disagree(m, args.load)
         cf = m.get('CrestFactor')
         if cf and 1.0 < cf < 12:                # remember what THIS mode really looks like
@@ -1929,6 +1973,317 @@ def fire_loop(scope, args, stop=None, phase=None, force=None, retarget=None):
             autoscale(scope, cycles=args.cycles)
         settle()
         rearm()
+
+
+HV_PROBE_6022 = 1000.0   # default CH1 probe ratio. The 6022 has no probe setting of its own, so it lives here
+HV_PROBES_6022 = {'1000:1': 1000.0, '100:1': 100.0, 'x10': 10.0}   # the Run tab's 'CH1 probe' choices
+CAPTURE_N_6022 = 2 ** 20  # samples/ch per grab while KEYED: 87 ms contiguous (94 ms wall, measured
+                         # 2026-11-24). Short 5.5 ms grabs held 2-3 periods of the CMC-V's ~370-550 Hz
+                         # coag modulation -> +-30% grab-to-grab, which let a still-falling coag pass
+                         # as settled at 0.68 s (+22%). 87 ms = ~40 periods. Detection keeps the 5.5 ms.
+BLOCKS_6022 = (1, 6)     # 87 ms grabs per point AFTER settling: direct / envelope (~0.5 s of a
+                         # modulated mode). Calibration knob if a coag/fulg point scatters between ReReads.
+# Turn-on settling. Some older units (Codman CMC-V, 2026-11-24) overshoot on keying and take ~1 s
+# to come down; a fixed wait graded the overshoot. Instead: track per-grab power (~100/s) and
+# capture once the last SETTLE_WIN of power matches the SETTLE_WIN ending SETTLE_LAG earlier.
+SETTLE_WIN, SETTLE_LAG = 0.5, 0.5   # s. Long grabs run ~6.4/s with processing (measured): >= 3 per window
+SETTLE_TOL = 0.02        # 2% -- or 3 standard errors of the per-grab scatter, whichever is larger
+                         # (a modulated mode scatters grab to grab). Calibration knob.
+SETTLE_MAX = 6.0         # s keyed without settling -> record it flagged NOT SETTLED with the fitted value
+QUIET_6022 = 0.25        # s below threshold before a keyed burst counts as released (one low grab is not)
+KEY_K = 4.0              # keyed = raw sd above KEY_K x the idle sd seen while armed (floor esu_meter.MIN_CODES)
+# Selective reads (Yuriy 2026-11-24, 'predict + grade'): the FIRST point of each mode settles fully and
+# teaches the mode's turn-on: droops (overshoot > OVER_MIN) or flat, and the curve shape. Later points:
+# flat -> read once FLAT_READ_S in; droops -> key ~1 s, predict_final() with the learned shape, grade
+# the prediction (report column 'predicted'). At most VERIFY_EVERY-1 predictions in a row, then one settles and checks
+# what the prediction would have said; off by more than PRED_TOL -> that mode settles every point.
+OVER_MIN = 0.05
+FLAT_READ_S = 0.5
+VERIFY_EVERY = 4
+PRED_TOL = 0.03          # calibration knob
+
+
+def settled_at(T, P, now):
+    """True once power has stopped moving: mean of the last SETTLE_WIN vs the SETTLE_WIN ending
+    SETTLE_LAG before it. A comparison across a lag, not a slope, so per-grab scatter averages out."""
+    import numpy as np
+    T, P = np.asarray(T, float), np.asarray(P, float)
+    a = P[(T > now - SETTLE_LAG - SETTLE_WIN) & (T <= now - SETTLE_LAG)]
+    b = P[T > now - SETTLE_WIN]
+    if len(a) < 3 or len(b) < 3:
+        return False
+    se = np.hypot(a.std() / len(a) ** .5, b.std() / len(b) ** .5)
+    return abs(b.mean() - a.mean()) <= max(SETTLE_TOL * abs(b.mean()), 3 * se)
+
+
+def fit_settle(T, P):
+    """Fit the turn-on curve two ways and return the better: P_inf + A/sqrt(t) (the shape
+    suggested 2026-11-24) and P_inf + A*exp(-t/tau) (a regulation loop catching up). Both are
+    linear in (P_inf, A) once tau is fixed, so: least squares, tau by grid. Returns
+    dict(model, p_inf, rms, tau) (tau None for 1/sqrt) or None with too little curve to fit."""
+    import numpy as np
+    T, P = np.asarray(T, float), np.asarray(P, float)
+    k = T > 0.02
+    T, P = T[k], P[k]
+    if len(T) < 8:
+        return None
+    best = [(_shape_ls(T, P, None) + (None,))]
+    best += [min((_shape_ls(T, P, tau) + (tau,) for tau in np.geomspace(0.03, 5, 80)), key=lambda r: r[1])]
+    p_inf, rms, tau = min(best, key=lambda r: r[1])
+    return dict(model='1/sqrt(t)' if tau is None else 'exp tau=%.2fs' % tau, p_inf=float(p_inf), rms=rms, tau=tau)
+
+
+def _shape_ls(T, P, tau):
+    """Least-squares P_inf for one fixed curve shape: tau None = A/sqrt(t), else A*exp(-t/tau)."""
+    import numpy as np
+    x = 1 / np.sqrt(T) if tau is None else np.exp(-T / tau)
+    X = np.c_[np.ones_like(x), x]
+    c = np.linalg.lstsq(X, P, rcond=None)[0]
+    return float(c[0]), float(np.sqrt(np.mean((X @ c - P) ** 2)))
+
+
+def predict_final(T, P, tau):
+    """P_inf from the first second or so of a keying, with the curve SHAPE learned on an earlier,
+    fully settled point of the same mode. With the shape fixed only (P_inf, A) are fitted, which
+    is well conditioned on a short stretch of curve. None with too few grabs."""
+    import numpy as np
+    T, P = np.asarray(T, float), np.asarray(P, float)
+    k = T > 0.02
+    return _shape_ls(T[k], P[k], tau)[0] if k.sum() >= 4 else None
+
+
+# Probe compensation off the 6022's own CAL output (Yuriy 2026-11-24: trust the probe check, not an ESU).
+# A 100 Hz square through the HV probe, averaged over 100 cycles (CAL and sampling share the FX2
+# crystal), rising edge aligned. Right after the edge the probe sits on its HIGH-frequency ratio --
+# what every ESU carrier sees; the flat top is its exact resistive ratio. Measured on the 100:1:
+# +11.9% at the corner, gone by ~300 us, matching V/I 56 ohm on a 50.0 ohm load.
+CAL_HZ, CAL_FS, CAL_RATE_ID = 100, 100e3, 110      # 100 Hz CAL, 100 kS/s (library rate id 110)
+CORNER_US = (10, 60)     # the corner is the decay fitted over this window and extrapolated back to the
+                         # edge. Not the first sample: the stock CAL edge jitters by a sample, which
+                         # pulls the first averaged sample low. Calibration knob.
+
+
+def comp_error(v, fs=CAL_FS, f=CAL_HZ):
+    """v = CAL square in volts (any scale). -> dict(err, k, step, shape) or None.
+    err = corner / flat - 1 (+ = overcompensated, reads high at RF); k = 1/(1+err), the voltage
+    correction; shape = one averaged half-cycle after the rising edge, as a fraction of the step."""
+    import numpy as np
+    per = int(round(fs / f))
+    if len(v) < 4 * per:
+        return None
+    a = np.asarray(v[:len(v) // per * per], float).reshape(-1, per).mean(0)
+    e = int(np.argmax(np.diff(np.r_[a, a[:1]])))
+    a = np.roll(a, -(e + 1))                     # index 0 = first sample after the rising edge
+    h = per // 2
+    top, base = a[int(.7 * h):h].mean(), a[h + int(.7 * h):].mean()
+    step = top - base
+    if step <= 0:
+        return None
+    shape = (a[:h] - base) / step - 1
+    i0, i1 = (int(round(u * 1e-6 * fs)) for u in CORNER_US)
+    t, y = np.arange(i0, i1 + 1) / fs, shape[i0:i1 + 1]
+    best = None
+    for tau in np.geomspace(5e-6, 2e-3, 120):    # shape = A exp(-t/tau): it decays to flat by definition
+        x = np.exp(-t / tau)
+        A = float(x @ y / (x @ x))
+        r = float(np.sum((A * x - y) ** 2))
+        if best is None or r < best[0]:
+            best = (r, A)
+    err = best[1]
+    return dict(err=err, k=1 / (1 + err), step=float(step), shape=shape)
+
+
+def predict_at(tau):
+    """s keyed before predicting: 2 time constants (the overshoot is down to ~14%), at least 0.8 s;
+    a 1/sqrt shape never flattens, so give it 1.5 s."""
+    return 1.5 if tau is None else max(0.8, 2 * tau)
+
+
+def fire_loop_6022(args, stop=None, phase=None, force=None, retarget=None):
+    """fire_loop() for the Hantek 6022BE: same contract -- yield (metrics, railed) per burst.
+
+    The 6022 streams (~100 grabs/s measured), so detection is immediate and ranges are found live
+    while the pedal is down (no pre-aim; `retarget` is just drained). Keyed = EITHER channel's raw
+    scatter above KEY_K x its own idle scatter, so a low CUT setting that only nudges the current
+    channel still counts. The value is taken once power has SETTLED (settled_at), not at a fixed
+    delay. V = CH1 x args.hvprobe x vmult, I = CH2 / coil / turns, then the SAME metrics() as the
+    DSO path plus turn-on keys (TurnOn_peak_W, Settle_s, Settled, Fit_*)."""
+    import time
+    from collections import deque
+    import numpy as np
+    import esu_meter as em
+    ph = phase or (lambda k: None)
+    sc = em.Scope(print)
+    clock = getattr(sc, 'clock', time.time)          # the demo's fake scope brings its own
+    g = {1: 1, 2: 1}
+    idle = {1: deque(maxlen=50), 2: deque(maxlen=50)}
+    hv = getattr(args, 'hvprobe', HV_PROBE_6022)
+    kv = 1.0 if getattr(args, 'vcal_off', False) else em.vcal(hv)   # calibrating: measure raw
+    nblk = BLOCKS_6022[bool(args.envelope)]
+
+    def grab(n=None):
+        g1, g2 = g[1], g[2]
+        r1, r2, fs = sc.grab(2, g1, g2, n)
+        V = sc.volts(r1, g1, 1) * hv * kv * args.vmult
+        I = sc.volts(r2, g2, 2) / COIL_V_PER_A / args.turns
+        s1, s2 = em.chan_stats(r1, V, fs, n is None), em.chan_stats(r2, I, fs, n is None)
+        g[1], g[2] = em.next_gain(g1, s1), em.next_gain(g2, s2)
+        return V, I, 1 / fs, s1, s2
+
+    def thr(c, k=1.0):
+        base = float(np.median(idle[c])) if idle[c] else 0.0
+        return k * max(em.MIN_CODES, KEY_K * base)
+
+    def keyed(s1, s2, k=1.0):
+        return s1['sd'] > thr(1, k) or s2['sd'] > thr(2, k)
+
+    def quiet_for(s1, s2, since):
+        """None while keyed; else when quiet started. 0.7x threshold = hysteresis."""
+        return None if keyed(s1, s2, 0.7) else (since if since is not None else clock())
+
+    try:
+        print(f"  6022BE connected   CH1 {hv:g}:1 probe, V cal x{kv:.3f}"
+              + ("" if kv != 1.0 or getattr(args, 'vcal_off', False) else "  (no probe correction -- Run tab: Probe comp)"))
+        n = 0
+        while not (stop and stop()):
+            ph('armed')
+            if retarget:
+                retarget()
+            *_, s1, s2 = grab()
+            if not keyed(s1, s2):
+                idle[1].append(s1['sd']); idle[2].append(s2['sd'])
+                continue
+            n += 1
+            ph('capture')
+            t_key = clock()
+            print(f"--- BURST {n} detected --- capturing (hold it until RELEASE shows)")
+            T, P, tail = [], [], deque(maxlen=nblk)
+            got, settle, early, railed, quiet, pred = [], None, False, False, None, None
+            learn = args.__dict__.setdefault('_turnon', {})      # per mode, lives for the run
+            mk = str(getattr(args, 'mode', ''))
+            lr = learn.get(mk)
+            plan = ('settle' if lr is None or not lr['ok'] or lr['since'] >= VERIFY_EVERY - 1
+                    else 'predict' if lr['droop'] else 'flat')
+            if plan == 'settle' and lr is not None and lr['ok']:
+                print(f"  (checking the {mk} prediction: this point settles fully)")
+            while not (stop and stop()):
+                V, I, dt, s1, s2 = grab(CAPTURE_N_6022)
+                now = clock() - t_key
+                quiet = quiet_for(s1, s2, quiet)
+                if quiet is not None:
+                    if clock() - quiet > QUIET_6022:
+                        early = True
+                        break
+                    continue
+                if s1['clipped'] or s2['clipped']:
+                    if now > SETTLE_MAX and not P:   # over range even at +-5 V: never a clean grab
+                        got, railed = [(V, I)], True
+                        break
+                    continue                      # ranging down: this grab is not a number
+                T.append(now); P.append(float(np.mean(s1['v'] * s2['v'])))
+                if plan == 'flat' and now >= FLAT_READ_S:
+                    settle = settle if settle is not None else now
+                elif plan == 'predict':
+                    tail.append((V, I))
+                    if now >= predict_at(lr['tau']):
+                        pred = predict_final(T, P, lr['tau'])
+                        if pred is not None:
+                            got = list(tail)
+                            break
+                    continue
+                if settle is None:
+                    tail.append((V, I))
+                    if settled_at(T, P, now):
+                        settle = now
+                    elif now > SETTLE_MAX:
+                        got = list(tail)
+                        break
+                    continue
+                got.append((V, I))
+                if len(got) >= nblk:
+                    break
+            if early or not got:
+                print(f"  burst {n} DISCARDED: released after {clock() - t_key:.1f} s, before power "
+                      f"settled -- hold it longer")
+                n -= 1
+                continue
+            m = metrics(np.concatenate([v for v, _ in got]), np.concatenate([i for _, i in got]),
+                        args.load, dt, freq=dom_freq(got[0][0], dt))
+            pk = float(np.max(np.convolve(P, np.ones(5) / 5, 'valid'))) if len(P) >= 5 else max(P)
+            fit = fit_settle(T, P)
+            measured = m['P_from_VxI (mean v*i)']
+            if pred is not None and measured > 0 and pred > 0:
+                # Graded as if settled: every power x pred/measured, every rms/peak x sqrt of it, so
+                # the three methods still agree with each other and warn_disagree stays meaningful.
+                r = pred / measured
+                for k in ('P_from_V (Vrms^2/R)', 'P_from_I (Irms^2*R)', 'P_from_VxI (mean v*i)'):
+                    m[k] *= r
+                for k in ('Vrms', 'Vpp', 'Vpeak', 'Irms', 'Ipeak'):
+                    m[k] *= r ** .5
+            m.update(Predicted=pred is not None, P_measured_W=measured, V_cal=kv)
+            final = m['P_from_VxI (mean v*i)']
+            m.update(TurnOn_peak_W=pk, Settle_s=settle if settle is not None else float('nan'),
+                     Settled=settle is not None,
+                     Fit_model=fit['model'] if fit else '', Fit_P_inf_W=fit['p_inf'] if fit else float('nan'))
+            print(f"  P: Vrms2/R={m['P_from_V (Vrms^2/R)']:.1f}  Irms2*R={m['P_from_I (Irms^2*R)']:.1f}"
+                  f"  v*i={final:.1f} W   Vrms={m['Vrms']:.1f} Irms={m['Irms']:.3f}"
+                  f" f={m['Freq_Hz']:,.0f}Hz ph={m['Phase_deg']:.0f}deg")
+            over = pk / final - 1 if final > 0 else 0.0
+            if pred is not None:
+                pass                                  # its own PREDICTED line below
+            elif settle is None:
+                print(f"  !! NOT SETTLED after {SETTLE_MAX:g} s keyed -- power still moving. Recorded the "
+                      f"last {nblk} grabs ({final:.1f} W); the turn-on curve fits {fit['model']} heading "
+                      f"for {fit['p_inf']:.1f} W." if fit else f"  !! NOT SETTLED after {SETTLE_MAX:g} s keyed")
+            elif over > 0.05:
+                agree = fit and abs(fit['p_inf'] - final) <= SETTLE_TOL * 2 * abs(final)
+                print(f"  turn-on overshoot: peak {pk:.1f} W -> {final:.1f} W ({over:+.0%}), settled after "
+                      f"{settle:.2f} s" + (f"; fit {fit['model']} -> {fit['p_inf']:.1f} W "
+                                           f"({'lines up' if agree else 'does NOT line up'})" if fit else ''))
+            else:
+                print(f"  settled after {settle:.2f} s")
+            if pred is not None:
+                lr['since'] += 1
+                print(f"  PREDICTED {final:.2f} W from {T[-1]:.2f} s keyed (measured {measured:.2f} W so far; "
+                      f"{mk} shape {'1/sqrt(t)' if lr['tau'] is None else 'exp tau=%.2fs' % lr['tau']} "
+                      f"learned at an earlier point)")
+            elif plan == 'flat':
+                lr['since'] += 1
+                print(f"  {mk} reads flat: taken at {settle:.2f} s")
+            elif settle is not None:                  # a full settle: learn, or check the prediction
+                droop = over > OVER_MIN and fit is not None
+                ok = True
+                if lr is not None and lr['ok'] and lr['droop']:
+                    k = np.asarray(T) <= predict_at(lr['tau'])
+                    guess = predict_final(np.asarray(T)[k], np.asarray(P)[k], lr['tau'])
+                    if guess is not None:
+                        err = guess / final - 1
+                        ok = abs(err) <= PRED_TOL
+                        print(f"  prediction check: would have said {guess:.2f} W, settled {final:.2f} W "
+                              f"({err:+.1%}) -> {'OK' if ok else 'TOO FAR OFF: ' + mk + ' settles every point now'}")
+                learn[mk] = dict(droop=droop, tau=fit['tau'] if droop else None, since=0, ok=ok)
+                if lr is None:
+                    print(f"  learned {mk}: " + (f"droops ({fit['model']}) -> next {mk} points predict from ~"
+                                                 f"{predict_at(fit['tau']):.1f} s keyed" if droop
+                                                 else f"flat -> next {mk} points read at {FLAT_READ_S:g} s"))
+            warn_modulated(m)
+            warn_inverted(m)
+            warn_disagree(m, args.load)
+            print(f"  burst window {clock() - t_key:.1f} s")
+            yield m, railed
+            if railed:
+                print("  !! that burst was SATURATED even at the +-5 V range -- use the 1000:1 probe / fewer turns")
+            ph('release')
+            quiet = None
+            while not (stop and stop()):
+                if force and force():
+                    break
+                *_, s1, s2 = grab()
+                quiet = quiet_for(s1, s2, quiet)
+                if quiet is not None and clock() - quiet > 0.5:   # half a second of nothing = pedal up
+                    break
+    finally:
+        sc.close()
 
 
 def watch(args):
@@ -2102,7 +2457,8 @@ def results_csv(path, sn, model, rows, meas):
         w = csv.writer(f)
         w.writerow(['sn', 'model', 'mode', 'setting', 'load_ohm', 'expected_W', 'tol_pct',
                     'measured_W', 'pass', 'method', 'wiring',
-                    'Vrms', 'Irms', 'Freq_Hz', 'Phase_deg'])
+                    'Vrms', 'Irms', 'Freq_Hz', 'Phase_deg',
+                    'turnon_peak_W', 'settle_s', 'settled', 'predicted', 'v_cal'])   # 6022BE only; blank from the DSO
         for i in sorted(meas):
             r, m = rows[i], meas[i]
             got = m['P_from_VxI (mean v*i)']
@@ -2115,7 +2471,12 @@ def results_csv(path, sn, model, rows, meas):
                         # an unresolved carrier is NaN, and round(nan) raises -- a blank cell
                         # is the honest answer and does not cost the tech the whole export
                         round(m['Freq_Hz']) if m['Freq_Hz'] == m['Freq_Hz'] else '',
-                        round(m['Phase_deg'], 1)])
+                        round(m['Phase_deg'], 1),
+                        round(m['TurnOn_peak_W'], 2) if 'TurnOn_peak_W' in m else '',
+                        round(m['Settle_s'], 2) if m.get('Settle_s') == m.get('Settle_s') and 'Settle_s' in m else '',
+                        m['Settled'] if 'Settled' in m else '',
+                        m['Predicted'] if 'Predicted' in m else '',
+                        round(m['V_cal'], 4) if 'V_cal' in m else ''])
     return path
 
 
@@ -2221,7 +2582,7 @@ def wizard():
     Stdlib tkinter/ttk only — no new dependency, ships inside the existing exe."""
     import tkinter as tk
     from tkinter import ttk, messagebox, filedialog
-    import contextlib, queue, threading, types
+    import contextlib, queue, threading, time, types
 
     S = types.SimpleNamespace(rows=[], meas={}, cursor=None, last=-1, stop=True, thread=None, path='',
                               q=queue.Queue(), style=None, force=False, reaim=False,
@@ -2431,6 +2792,18 @@ def wizard():
         ttk.Label(f1, text=lbl).grid(row=0, column=2 * i, padx=(0 if i == 0 else 12, 4))
         e = ttk.Entry(f1, width=w); e.insert(0, dflt); e.grid(row=0, column=2 * i + 1)
         fields[key] = e
+    SCOPES = ('Hantek DSO2C50', 'Hantek 6022BE')
+    S.scope = tk.StringVar(value=prefs().get('scope', SCOPES[0]))
+    ttk.Label(f1, text="Scope").grid(row=0, column=10, padx=(12, 4))
+    sbox = ttk.Combobox(f1, textvariable=S.scope, values=SCOPES, state='readonly', width=16)
+    sbox.grid(row=0, column=11)
+    sbox.bind('<<ComboboxSelected>>', lambda _e: prefs(scope=S.scope.get()))
+    # 6022 only: the DSO2C50 takes its probe ratio from its own CH1 probe menu
+    S.hvp = tk.StringVar(value=prefs().get('hvprobe', '1000:1'))
+    ttk.Label(f1, text="6022 CH1 probe").grid(row=0, column=12, padx=(12, 4))
+    hbox = ttk.Combobox(f1, textvariable=S.hvp, values=list(HV_PROBES_6022), state='readonly', width=7)
+    hbox.grid(row=0, column=13)
+    hbox.bind('<<ComboboxSelected>>', lambda _e: prefs(hvprobe=S.hvp.get()))
 
     # Colour, not wording, is what a tech reads from across the bench — the ESU is usually
     # on a different table from the PC. Green = key it, red = let go, blue = do not move.
@@ -2553,14 +2926,15 @@ def wizard():
         # ponytail: redirect_stdout is process-global, which is safe only because this is the
         # ONE worker thread and the Tk thread never prints. Two workers would interleave.
         with contextlib.redirect_stdout(_QueueWriter(S.q)):
-            scope = None
+            scope = depth0 = None
             try:
-                scope = connect(args.resource)
-                try: depth0 = scope.query(':ACQuire:POINts?').strip()
-                except Exception: depth0 = None
-                drain(scope)                     # drop any stale reply before :MEASure polling
-                measure_on(scope)
-                scope.write(':TRIGger:SWEep AUTO')
+                if not args.scope6022:
+                    scope = connect(args.resource)
+                    try: depth0 = scope.query(':ACQuire:POINts?').strip()
+                    except Exception: depth0 = None
+                    drain(scope)                     # drop any stale reply before :MEASure polling
+                    measure_on(scope)
+                    scope.write(':TRIGger:SWEep AUTO')
 
                 def aim():
                     i = target()
@@ -2585,9 +2959,10 @@ def wizard():
                     return False
 
                 aim()
-                for m, railed in fire_loop(scope, args, stop=lambda: S.stop, force=took_force,
-                                           retarget=took_reaim,
-                                           phase=lambda k: S.q.put(('phase', k))):
+                kw = dict(stop=lambda: S.stop, force=took_force, retarget=took_reaim,
+                          phase=lambda k: S.q.put(('phase', k)))
+                for m, railed in (fire_loop_6022(args, **kw) if args.scope6022
+                                  else fire_loop(scope, args, **kw)):
                     i = target()
                     if i is None:
                         print("  no pending point — pick a row and hit ReRead")
@@ -2626,6 +3001,8 @@ def wizard():
             args.fire_ch = int(fields['fire_ch'].get() or 2)
             args.headroom = int(fields['headroom'].get() or 0)
             args.acq = 'NORMal'
+            args.scope6022 = S.scope.get() == 'Hantek 6022BE'    # tk vars: read here, not in the thread
+            args.hvprobe = HV_PROBES_6022[S.hvp.get()]
         except ValueError:
             return messagebox.showerror("Start", "turns / mult / channel must be numbers")
         S.stop = False
@@ -2663,6 +3040,124 @@ def wizard():
         prefs(results_dir=os.path.dirname(p))
         messagebox.showinfo("Saved", p)
 
+    def probe_comp():
+        """Probe comp window: live averaged CAL corner, error %, trim to 0 or save the correction.
+        The correction goes to esu_meter.CAL_FILE for the selected probe ratio; Run, Live and ESU
+        Meter use it."""
+        import numpy as np
+        import esu_meter as em
+        if S.scope.get() != 'Hantek 6022BE':
+            return messagebox.showinfo("Probe comp", "Probe comp is for the Hantek 6022BE (pick it in Scope).")
+        if (S.thread and S.thread.is_alive()) or (getattr(S, 'lthread', None) and S.lthread.is_alive()):
+            return messagebox.showerror("Probe comp", "Stop the run / Live view first.")
+        probe = HV_PROBES_6022[S.hvp.get()]
+        if probe > 200:
+            return messagebox.showerror("Probe comp", f"The CAL square is 2 V: through a {S.hvp.get()} probe that is "
+                                        f"{2000 / probe:.0f} mV, too small for the 6022 to see. Use it for 100:1 or x10.")
+        w = tk.Toplevel(root); w.title(f"Probe comp — {S.hvp.get()} probe on CH1")
+        ttk.Label(w, text="Probe on CH1: tip on the CAL hook, ground clip on CAL ground. Turn the probe's "
+                          "trimmer until the corner reads 0% (green). Can't get there? Save the correction.",
+                  wraplength=560, justify='left').pack(anchor='w', padx=10, pady=(10, 4))
+        big = tk.Label(w, text="starting…", font=('Consolas', 26, 'bold')); big.pack(padx=10)
+        sub = tk.Label(w, text="", font=('Segoe UI', 10), fg='#555'); sub.pack(padx=10)
+        CW, CH = 560, 220
+        cv = tk.Canvas(w, width=CW, height=CH, bg='white', highlightthickness=1, highlightbackground='#ccc')
+        cv.pack(padx=10, pady=6)
+        saved = tk.Label(w, text="", font=('Segoe UI', 10)); saved.pack(padx=10)
+        bar = ttk.Frame(w); bar.pack(fill='x', padx=10, pady=(4, 10))
+        st = dict(stop=False, last=None)
+        q2 = queue.Queue()
+
+        def show_saved():
+            k = em.vcal(probe)
+            saved.configure(text=f"Correction in use for {S.hvp.get()}: x{k:.3f}" + ("  (none)" if k == 1.0 else ""))
+
+        def ypix(f):                              # fraction of step -> pixel; +-30% visible
+            return CH / 2 - f / 0.30 * (CH / 2 - 10)
+
+        def draw(r):
+            cv.delete('all')
+            for f, col in ((0.02, '#bfe3c6'), (-0.02, '#bfe3c6'), (0, '#888')):
+                cv.create_line(0, ypix(f), CW, ypix(f), fill=col, dash=() if f == 0 else (3, 3))
+            n = min(len(r['shape']), int(500e-6 * CAL_FS))     # first 500 us after the edge
+            pts = []
+            for i in range(n):
+                pts += [i * (CW - 20) / max(1, n - 1) + 10, ypix(float(np.clip(r['shape'][i], -0.3, 0.3)))]
+            cv.create_line(*pts, fill='#0b4f9e', width=2)
+            cv.create_text(12, 12, anchor='w', text="0–500 µs after the CAL edge", fill='#555')
+
+        def poll():
+            try:
+                while True:
+                    kind, x = q2.get_nowait()
+                    if kind == 'err':
+                        big.configure(text="—", fg='#a51c1c'); sub.configure(text=x)
+                    elif kind == 'clip':
+                        big.configure(text="CLIPPED", fg='#a51c1c'); sub.configure(text=x)
+                    else:
+                        st['last'] = x
+                        ok = abs(x['err']) <= 0.02
+                        big.configure(text=f"corner {x['err']:+.1%}", fg='#12802f' if ok else '#a51c1c')
+                        vs = x['step']
+                        sub.configure(text=f"{'over' if x['err'] > 0 else 'under'}compensated -> correction x{x['k']:.3f}"
+                                           f"     DC step {vs:.2f} V (CAL is ~2 V"
+                                           + ("" if 1.6 <= vs <= 2.4 else " — check the probe is on CAL and the ratio") + ")")
+                        draw(x)
+            except queue.Empty:
+                pass
+            if not st['stop']:
+                w.after(200, poll)
+
+        def worker():
+            sc = None
+            try:
+                sc = em.Scope(lambda m: q2.put(('err', m)))
+                s6 = sc.s
+                s6.set_calibration_frequency(CAL_HZ)
+                s6.set_num_channels(2); s6.set_sample_rate(CAL_RATE_ID)
+                s6.set_ch1_voltage_range(10); s6.set_ch2_voltage_range(10)   # +-0.5 V: 20 mVpp at 100:1
+                per = int(CAL_FS / CAL_HZ)
+                s6.read_data(20000, raw=True, timeout=3000)
+                while not st['stop']:
+                    c1, _ = s6.read_data(100 * per, raw=True, timeout=5000)
+                    raw = np.frombuffer(c1, np.uint8)
+                    if np.mean((raw <= 1) | (raw >= 254)) > 0.001:
+                        q2.put(('clip', "over the +-0.5 V range: is the probe set to its divide position?"))
+                        continue
+                    r = comp_error(sc.volts(raw, 10, 1) * probe)
+                    q2.put(('data', r) if r else ('err', "no square wave on CH1 — is the probe on the CAL hook?"))
+            except Exception as e:
+                q2.put(('err', str(e)))
+            finally:
+                if sc:
+                    with contextlib.suppress(Exception):
+                        sc.s.set_calibration_frequency(1000)
+                    sc.close()
+
+        def save():
+            r = st['last']
+            if not r:
+                return
+            em.save_vcal(probe, r['k'], f"probe comp on CAL: corner {r['err']:+.1%}")
+            show_saved(); log(f"6022 V correction for {S.hvp.get()} probe saved: x{r['k']:.3f} (corner {r['err']:+.1%})")
+
+        def clear():
+            em.save_vcal(probe, 1.0, "cleared: probe trimmed flat on CAL")
+            show_saved(); log(f"6022 V correction for {S.hvp.get()} probe cleared (x1.000)")
+
+        def close():
+            st['stop'] = True
+            w.after(400, w.destroy)
+
+        ttk.Button(bar, text="Save as correction", command=save).pack(side='left')
+        ttk.Button(bar, text="Clear correction (trimmed flat)", command=clear).pack(side='left', padx=6)
+        ttk.Button(bar, text="Close", command=close).pack(side='right')
+        w.protocol('WM_DELETE_WINDOW', close)
+        show_saved()
+        S.thread = threading.Thread(target=worker, daemon=True)   # blocks Start / Live while open
+        S.thread.start()
+        poll()
+
     btns = ttk.Frame(rf); btns.pack(fill='x', padx=8, pady=(0, 8))
     b_start = ttk.Button(btns, text="Start (arm fire-detect)", command=start); b_start.pack(side='left')
     b_stop = ttk.Button(btns, text="Stop", command=stop); b_stop.pack(side='left', padx=6)
@@ -2671,6 +3166,7 @@ def wizard():
     ttk.Button(btns, text="Re-run whole mode", command=rerun_mode).pack(side='left')
     ttk.Button(btns, text="Force re-arm", command=force_rearm).pack(side='left', padx=6)
     ttk.Button(btns, text="Save results…", command=save_results).pack(side='right')
+    ttk.Button(btns, text="Probe comp…", command=probe_comp).pack(side='right', padx=6)
 
     # ================= tab 3: load convert =================
     cf = ttk.Frame(nb); nb.add(cf, text=' 3. Load convert ')
@@ -2865,6 +3361,13 @@ def wizard():
     def lworker(turns):
         scope = None
         try:
+            if S.l6022:
+                import esu_meter as em
+                scope, st = em.Scope(print), {'g': {1: 1, 2: 1}, 'last': None, 'probe': S.lprobe * em.vcal(S.lprobe)}
+                while not S.lstop:
+                    S.q.put(('live', live_read_6022(scope, st, turns, S.lb)))
+                    time.sleep(0.3)              # ~3 frames/s: readable, and the trend history spans ~40 s
+                return
             scope = connect(None)
             st = live_setup(scope)
             while not S.lstop:
@@ -2877,6 +3380,8 @@ def wizard():
             S.q.put(('livedone',))
 
     def lstart():
+        S.l6022 = S.scope.get() == 'Hantek 6022BE'     # tk var: read here, not in the thread
+        S.lprobe = HV_PROBES_6022[S.hvp.get()]
         if S.thread and S.thread.is_alive():
             return messagebox.showerror("Live", "the Run tab is using the scope — Stop it first")
         if S.lthread and S.lthread.is_alive():
@@ -3442,8 +3947,126 @@ def demo():
         _nc = results_csv(os.path.join(td, 'nan.csv'), 'SN1', 'M', back, {1: _nanm})
         _hd, _r = open(_nc, encoding='utf-8').read().strip().split('\n')
         assert len(_hd.split(',')) == len(_r.split(',')) and _r.split(',')[13] == '', _r
+    # 6022BE path, on a fake scope (no USB, 10 ms per grab on its own clock). 50 codes = 200 Vrms at
+    # the HV tip and 0.4 Arms at the coil, 400 kHz, into 500 ohm = 80 W. Checks: the HV-probe and
+    # coil/turns scaling (all three powers agree), a CMC-V-style turn-on overshoot is waited out and
+    # the SETTLED value recorded, a low CUT setting (5 codes) with a one-grab dropout still counts,
+    # and the turn-on fit tells the two curve shapes apart.
+    import esu_meter as em, types as _types, numpy as np
+
+    class _Fake6022:
+        amp = staticmethod(lambda k: 50.0 if 3 < k <= 40 else 0.0)
+
+        def __init__(self, say=None):
+            self.k = 0
+
+        def clock(self):
+            return self.k * 0.01
+
+        def grab(self, nch, g1, g2, n=None):   # n ignored: 1M-sample fakes only slow the demo
+            self.k += 1
+            t = np.arange(em.SAMPLES) / 12e6 + self.k * 1e-3
+            raw = np.round(128 + self.amp(self.k) * np.sin(2 * np.pi * 400e3 * t)).astype(np.uint8)
+            return raw, raw.copy(), 12e6
+
+        def volts(self, raw, g, ch):
+            return (raw.astype(float) - 128) * ((200 * 2 ** .5 / HV_PROBE_6022) if ch == 1
+                                                else 0.4 * 2 ** .5 * COIL_V_PER_A) / 50
+
+        def close(self):
+            pass
+
+    def _one(amp):
+        _Fake6022.amp = staticmethod(amp)
+        got = []
+        for m, railed in fire_loop_6022(_types.SimpleNamespace(vmult=1.0, turns=1, fire_ch=2,
+                                                                envelope=False, load=500.0),
+                                        stop=lambda: bool(got)):
+            got.append((m, railed))
+        assert len(got) == 1 and not got[0][1], got
+        return got[0][0]
+
+    import tempfile as _tf, pathlib as _pl
+    _real, _realcal = em.Scope, em.CAL_FILE
+    em.Scope, em.CAL_FILE = _Fake6022, _pl.Path(_tf.mkdtemp()) / 'cal.json'   # never the PC's real cal
+    try:
+        # CMC-V: keys at 2x amplitude (4x power), regulates down with tau 0.3 s
+        _m = _one(lambda k: 50.0 * (1 + np.exp(-(k - 4) * 0.01 / 0.3)) if 3 < k <= 400 else 0.0)
+        for _k in ('P_from_V (Vrms^2/R)', 'P_from_I (Irms^2*R)', 'P_from_VxI (mean v*i)'):
+            assert abs(_m[_k] - 80.0) < 1.6, (_k, _m[_k])          # the SETTLED 80 W, not the spike
+        assert _m['Settled'] and 0.8 < _m['Settle_s'] < 2.5 and _m['TurnOn_peak_W'] > 200, _m
+        assert _m['Fit_model'].startswith('exp') and abs(_m['Fit_P_inf_W'] - 80) < 2.4, _m['Fit_P_inf_W']
+        assert abs(_m['Freq_Hz'] - 400e3) < 1e3, _m['Freq_Hz']
+        # low CUT: 5 codes (was under the old 6-code threshold), one dead grab mid-burst
+        _m = _one(lambda k: 5.0 if 3 < k <= 200 and k != 60 else 0.0)
+        assert abs(_m['P_from_VxI (mean v*i)'] - 0.8) < 0.08, _m['P_from_VxI (mean v*i)']
+        # fit: each shape is recognised and extrapolated
+        _t = np.arange(1, 300) * 0.01
+        _f = fit_settle(_t, 50 + 12 / np.sqrt(_t))
+        assert _f['model'] == '1/sqrt(t)' and abs(_f['p_inf'] - 50) < 0.5, _f
+        _f = fit_settle(_t, 50 + 40 * np.exp(-_t / 0.4))
+        assert _f['model'].startswith('exp') and abs(_f['p_inf'] - 50) < 0.5, _f
+        assert not settled_at(_t, 50 + 40 * np.exp(-_t / 0.4), 0.8) and settled_at(_t, 50 + 40 * np.exp(-_t / 0.4), 2.9)
+        # selective reads: 5 keyings of a drooping mode (settings scale amplitude 0.6..1.0), then a
+        # flat mode. Droop: #1 settles + learns, #2-#4 predicted, #5 settles to check the prediction.
+        def _many(amps, droop, mode):
+            def amp(k):
+                i, j = divmod(k - 4, 500)                     # 400 grabs keyed, 100 idle, repeat
+                if k <= 3 or i >= len(amps) or j >= 400:
+                    return 0.0
+                return 50.0 * amps[i] * (1 + (np.exp(-j * 0.01 / 0.3) if droop else 0.0))
+            _Fake6022.amp = staticmethod(amp)
+            a = _types.SimpleNamespace(vmult=1.0, turns=1, fire_ch=2, envelope=False, load=500.0, mode=mode)
+            got = []
+            for m, railed in fire_loop_6022(a, stop=lambda: len(got) >= len(amps)):
+                got.append(m)
+            return got
+        _amps = [0.6, 0.7, 0.8, 0.9, 1.0]
+        _ms = _many(_amps, True, 'coag')
+        assert [x['Predicted'] for x in _ms] == [False, True, True, True, False], [x['Predicted'] for x in _ms]
+        for _x, _s in zip(_ms, _amps):
+            assert abs(_x['P_from_VxI (mean v*i)'] / (80 * _s ** 2) - 1) < 0.03, (_s, _x['P_from_VxI (mean v*i)'])
+            assert abs(_x['P_from_V (Vrms^2/R)'] / _x['P_from_VxI (mean v*i)'] - 1) < 0.02   # scaled together
+        _ms = _many([0.5, 1.0], False, 'cut')
+        assert [x['Predicted'] for x in _ms] == [False, False] and _ms[1]['Settle_s'] < 0.6, _ms[1]['Settle_s']
+        assert abs(_ms[1]['P_from_VxI (mean v*i)'] - 80) < 1.6
+        # live view on the same fake
+        _Fake6022.amp = staticmethod(lambda k: 50.0 if 3 < k <= 40 else 0.0)
+        _f = _Fake6022(); _f.k = 5
+        _r = live_read_6022(_f, {'g': {1: 1, 2: 1}, 'last': None}, 1)
+        assert _r['on'] and abs(_r['w'] - 80) < 0.8 and abs(_r['ohm'] - 500) < 5 and not _r['railed'], _r
+        _f.k = 100
+        assert not live_read_6022(_f, {'g': {1: 1, 2: 1}, 'last': None}, 1)['on']
+        # probe comp: a 100 Hz CAL square through an overcompensated probe (+12% corner, tau 90 us),
+        # 20 mVpp on the +-0.5 V range = ~5 codes + 0.5 code noise, like the bench; and a flat one
+        _rng = np.random.default_rng(1)
+        _t = np.arange(200000) / CAL_FS
+        _ph = (np.arange(len(_t)) % int(CAL_FS / CAL_HZ)) / (CAL_FS / CAL_HZ)   # integer phase: no fp drift
+        _since = np.where(_ph < .5, _ph, _ph - .5) / CAL_HZ
+        for _over, _want in ((0.12, 0.12), (0.0, 0.0)):
+            _sq = np.where(_ph < .5, 1.0, 0.0)
+            _sq += np.where(_ph < .5, 1, -1) * _over * np.exp(-_since / 90e-6)
+            _codes = np.round(128 + _sq * 5.1 + _rng.normal(0, 0.5, len(_t)))
+            _r = comp_error((_codes - 128) * 0.0039 * 100)
+            assert abs(_r['err'] - _want) < 0.015 and abs(_r['k'] - 1 / (1 + _r['err'])) < 1e-9, (_over, _r['err'])
+        # Pearson on backwards: same watts, flagged
+        _tt = np.arange(4000) / 12e6
+        _vv, _ii = 100 * np.sin(2 * np.pi * 1e6 * _tt + 0.15), np.sin(2 * np.pi * 1e6 * _tt)
+        _a, _b = metrics(_vv, _ii, 100.0, 1 / 12e6), metrics(_vv, -_ii, 100.0, 1 / 12e6)
+        assert _b['I_inverted'] and not _a['I_inverted'], (_a['I_inverted'], _b['I_inverted'])
+        assert abs(_b['P_from_VxI (mean v*i)'] - _a['P_from_VxI (mean v*i)']) < 1e-9 and _b['P_from_VxI (mean v*i)'] > 0
+        assert abs(_b['Phase_deg'] - _a['Phase_deg']) < 1e-6 < _a['Phase_deg'] < 10
+        # V calibration: x0.9 on the 1000:1 probe scales V only -> v*i x0.9, V^2/R x0.81, I^2R untouched
+        em.save_vcal(1000, 0.9, 'demo')
+        assert em.vcal(1000) == 0.9 and em.vcal(100) == 1.0
+        _m = _one(lambda k: 50.0 if 3 < k <= 200 else 0.0)
+        assert abs(_m['P_from_VxI (mean v*i)'] - 72) < 1.4 and abs(_m['P_from_I (Irms^2*R)'] - 80) < 1.6, _m
+        assert abs(_m['Vrms'] / _m['Irms'] - 450) < 9 and _m['V_cal'] == 0.9
+    finally:
+        em.Scope, em.CAL_FILE = _real, _realcal
     print("demo OK — 20 W by all three methods, freq 4 kHz + fractional-bin 471 kHz, Vrms 100 V, "
-          "snap125, clip/rail detection, session/verdict, min-max == +/- profile round trip")
+          "snap125, clip/rail detection, session/verdict, min-max == +/- profile round trip, "
+          "6022BE: 80 W after a turn-on overshoot, low-CUT detect, turn-on fit, learn-then-predict, probe comp + V calibration, inverted-coil fix, live read")
 
 
 def make_parser():

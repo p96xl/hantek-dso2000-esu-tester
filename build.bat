@@ -12,7 +12,9 @@ REM not -- an `exit /b 1` written that way ends the script on a SUCCESSFUL step.
 
 REM `python -m PyInstaller`, not `pyinstaller`: the console script is not always on PATH even
 REM when the package is installed, and the bare name fails with a message that scrolls past.
-python -m pip install -r requirements.txt libusb-package pyinstaller
+REM Hantek 6022BE support: same pinned library as build_meter.bat (no PyPI release). Bump both together.
+set LIB6022=https://github.com/Ho-Ro/Hantek6022API/archive/cf6a1032f1064397b98da6f297f7ba6f71b5fb78.zip
+python -m pip install -r requirements.txt libusb-package pyinstaller libusb1 "%LIB6022%"
 if errorlevel 1 (
     echo.
     echo FAILED: pip install did not complete.
@@ -38,6 +40,7 @@ REM --windowed  = no background console when techs double-click the wizard.
 REM (CLI text modes like --calcheck/--list still run, but print nowhere on the exe; run those from `python esu_test.py`.)
 python -m PyInstaller --noconfirm --clean --onefile --windowed ^
   --collect-all pyvisa --collect-all pyvisa_py --collect-all usb ^
+  --collect-all PyHT6022 --collect-all usb1 --hidden-import esu_meter ^
   --add-binary "libusb-1.0.dll;." ^
   esu_test.py
 if errorlevel 1 (

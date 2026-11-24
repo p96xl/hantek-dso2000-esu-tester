@@ -36,3 +36,6 @@ vault-pending/
 # machine reference tables — transcribed from vendor service manuals, kept off GitHub.
 # The wizard opens/saves them through a file dialog; refs/README.md says how to write one.
 refs/*.csv
+
+# 6022 diagnostic recordings (rows carry per-unit measurements)
+traces/
