@@ -29,6 +29,48 @@ PHASE = {'idle':     ('#4a4a4a', "IDLE"),
          'release':  ('#a51c1c', "✋  RELEASE THE PEDAL"),
          'done':     ('#12802f', "ALL POINTS MEASURED")}
 
+# What every button does, in the words the tech needs. One place, so the hover text, the status bar
+# and docs/03-running-a-test.md section 3.7 say the same thing. Keyed by the button's own text.
+TIPS = {
+    'Open profile': "Open the machine profile (.csv) for the ESU model you test. Do this first.",
+    'Save profile': "Save the profile after you change it on tab 1. Save it on the shared drive.",
+    'START test': "Checks your inputs, shows the hookup checklist, then waits for you to key the ESU. "
+                  "Follow the colour banner.",
+    'STOP': "Stops the test after the current burst. The results stay on the screen.",
+    'Re-read row': "Measures the selected row again. Use it when one reading looks wrong, or after you fix the "
+                   "hookup. Click the row on tab 2 first.",
+    'Re-run mode': "Clears every row of one mode and measures them all again. Use it after you fix the leads "
+                   "or the hookup for that mode. Click any row of the mode on tab 2 first.",
+    'Force re-arm': "Use it only when the banner is stuck, for example on RELEASE THE PEDAL after you released "
+                    "it. The program gets ready for the next burst. Nothing is lost.",
+    'Save report': "Saves the PDF report of all measured rows. Select CSV in the file type box to get the "
+                   "numbers for Excel.",
+    'Probe comp': "Hantek 6022BE only. Adjusts the HV probe to the scope, so the voltage is correct at high "
+                  "frequency. Do it for a new probe, or when the three power numbers do not agree. "
+                  "Steps: guide section 3.8.",
+    'Help': "Opens the guide (PDF).",
+    'ENVELOPE  (modulated: blend / coag / fulg)': "Sets the selected rows to ENVELOPE capture. Use it for every "
+        "mode that is not pure cut (blend, coag, fulgurate, spray). The service manual tells you which.",
+    'direct  (CW: cut)': "Sets the selected rows to direct capture. Use it for pure cut (continuous wave) only.",
+    'Add': "Adds one row for each setting of this mode, from the first setting to the last, at this step.",
+    'Apply': "Puts the numbers above into every selected row. An empty box keeps the old value.",
+    'Delete selected': "Deletes the selected rows from the profile. Save the profile to keep the change.",
+    '▶  Start live view': "Starts the live meter. Then key the ESU. Stop it before you press START test.",
+    '■  Stop': "Stops the live meter, so the scope is free for a test.",
+    'Save reading': "Adds the numbers on the screen to Documents\\ESU Test\\live_readings.csv (opens in Excel). "
+                    "Type a note first.",
+    'Save as correction': "Keeps the remaining probe error as a correction factor. Use it when the probe "
+                          "trimmer cannot get the corner to 0 %.",
+    'Clear correction (trimmed flat)': "Removes the correction factor. Use it after you trimmed the probe to 0 %.",
+}
+
+
+def explain(w, text):
+    """Hover text (rich text, so Qt wraps it) and the status-bar line for one widget."""
+    w.setToolTip(f"<p>{text}</p>")
+    w.setStatusTip(text)
+
+
 TAG_BG = {'pass': '#d8f5d8', 'fail': '#f8d8d8', 'aim': '#fff3c4', 'susp': '#ffe0b2'}
 
 # A log line that starts with one of these is a hookup/trust problem: copy it to the warning strip.
@@ -153,6 +195,35 @@ class Wizard(W.QMainWindow):
         self.pump_t = QtCore.QTimer(self, timeout=self.pump, interval=120)
         self.pump_t.start()
         self.buttons()
+        # Every button explains itself: hover = a tooltip, and the same words in the status bar.
+        sb = self.statusBar()
+        sb.setStyleSheet("font-size:12pt; padding:4px; background:#eef1f5")
+        sb.showMessage("Point at any button to see what it does.")
+        for b in self.findChildren(W.QPushButton):
+            if b.text() in TIPS:
+                explain(b, TIPS[b.text()])
+        for w, text in (
+                (self.e_model, "The machine model. It is printed on the report. Check it is the ESU you test."),
+                (self.r_minmax, "Use this when the service manual gives a range, e.g. 25 – 37 W."),
+                (self.r_pm, "Use this when the service manual gives a value and a percent, e.g. 31 W ± 20 %."),
+                (self.e_mode, "Mode name as on the ESU front panel: cut, coag, blend, bipolar …"),
+                (self.e_lo, "First dial setting to test."), (self.e_hi, "Last dial setting to test."),
+                (self.e_st, "Distance between settings. 10 = test 0, 10, 20 …"),
+                (self.e_ld, "The load (ohms) the service manual uses for this mode."),
+                (self.e_a, "Min W (or Nominal W) for the selected rows. Empty = keep."),
+                (self.e_b, "Max W (or ± %) for the selected rows. Empty = keep."),
+                (self.e_l2, "Load in ohms for the selected rows. Empty = keep."),
+                (self.e_wir, "How to connect the leads for this mode. The run banner shows it. '-' clears it."),
+                (self.sbox, "The scope on the bench: Hantek DSO2C50 or Hantek 6022BE."),
+                (self.hbox, "6022BE only: the ratio printed on the HV probe on CH1. "
+                            "(The DSO2C50 uses its own CH1 probe menu.)"),
+                (self.l_lo, "Optional. Lowest good watts. The meter then says LOW / OK / HIGH."),
+                (self.l_hi, "Optional. Highest good watts."),
+                (self.l_note, "Mode, setting and serial number. It goes into the saved reading.")):
+            explain(w, text)
+        for w in self.findChildren(W.QWidget):      # the input boxes already carry a tooltip
+            if w.toolTip() and not w.statusTip():
+                w.setStatusTip(w.toolTip())
 
     # ---------------------------------------------------------------- helpers
     def err(self, title, msg):
@@ -181,9 +252,9 @@ class Wizard(W.QMainWindow):
         sp = W.QStyle.StandardPixmap
         st = self.style()
 
-        def act(text, icon, fn, tip):
+        def act(text, icon, fn, _short):
             a = QtGui.QAction(st.standardIcon(icon), text, self)
-            a.setToolTip(tip)
+            explain(a, TIPS[text.replace('\n', ' ')])
             a.triggered.connect(fn)
             tb.addAction(a)
             return a
@@ -900,6 +971,7 @@ class Wizard(W.QMainWindow):
         bar = W.QHBoxLayout()
         for txt, fn in (("Save as correction", save), ("Clear correction (trimmed flat)", clear)):
             b = W.QPushButton(txt); b.clicked.connect(fn); bar.addWidget(b)
+            explain(b, TIPS[txt])
         bar.addStretch()
         b = W.QPushButton("Close"); b.clicked.connect(dlg.accept); bar.addWidget(b)
         lay.addLayout(bar)
