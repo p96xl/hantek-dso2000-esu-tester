@@ -3,3 +3,4 @@ pyvisa-py
 pyusb
 numpy
 matplotlib
+PySide6

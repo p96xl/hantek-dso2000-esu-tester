@@ -201,115 +201,151 @@ def fmt(x, spec, unit):
     return '%s %-3s' % (('—'.rjust(w)) if x is None or x != x else spec % x, unit)
 
 
+def hookup(p, s1, s2, load):
+    """One plain sentence when the readings say the HOOKUP is wrong, else ''. Only judged with both
+    channels showing signal: a resistive load makes V/I = the load and V·I positive, nothing else does."""
+    if not (s1 and s2 and s1['keyed'] and s2['keyed'] and s2['rms'] and load == load):
+        return ''
+    if p.get('P = V·I', 0) < -0.3 * (p['P = V²/R'] * p['P = I²·R']) ** 0.5:
+        return ('CURRENT IS BACKWARDS: turn the Pearson coil around, or the HV probe tip and ground '
+                'clip are swapped. Power shown is sign-corrected; fix the hookup anyway.')
+    z = s1['rms'] / s2['rms']
+    if abs(z / load - 1) > 0.25:
+        return ('V/I = %.0f Ohm but Load says %.0f Ohm. Check: CH1/CH2 swapped? CH1 probe setting = the '
+                'probe? Coil turns = real passes? Load box = the load bank?' % (z, load))
+    return ''
+
+
 def gui():
-    import tkinter as tk
-    from tkinter import ttk, messagebox
+    """The window (Qt / PySide6). Big numbers, one big Save button, a yellow strip when the hookup looks wrong."""
+    from PySide6 import QtCore, QtWidgets as W
     try:
         prefs = json.loads(PREFS.read_text())
     except Exception:
         prefs = {}
-    root = tk.Tk()
-    root.title('ESU Meter')
-    root.minsize(560, 0)
-    big, mid = ('Consolas', 28, 'bold'), ('Segoe UI', 13)   # monospace: no jitter
+    app = W.QApplication.instance() or W.QApplication([])
+    app.setStyleSheet("* { font-size: 12pt; } QPushButton { min-height: 52px; padding: 4px 18px; "
+                      "font-size: 14pt; font-weight: bold; }")
+    win = W.QWidget()
+    win.setWindowTitle('ESU Meter')
+    win.setMinimumWidth(640)
+    lay = W.QVBoxLayout(win)
 
-    status = tk.Label(root, text='Starting...', font=mid, anchor='w', bg='#ddd', padx=8, pady=6)
-    status.pack(fill='x')
+    status = W.QLabel('Starting...')
+    status.setStyleSheet('font-size:15pt; padding:8px; background:#ddd')
+    lay.addWidget(status)
+    warn = W.QLabel('')
+    warn.setWordWrap(True)
+    warn.setStyleSheet('background:#ffd24a; color:#3a2a00; font-size:13pt; font-weight:bold; padding:8px')
+    warn.hide()
+    lay.addWidget(warn)
 
-    setup = ttk.Frame(root, padding=8)
-    setup.pack(fill='x')
-    vp = tk.StringVar(value=prefs.get('vprobe', 'HV probe 1000:1'))
-    co = tk.StringVar(value=prefs.get('coil', 'Pearson 0.1 V/A (1 MOhm)'))
-    turns = tk.StringVar(value=prefs.get('turns', '1'))
-    load = tk.StringVar(value=prefs.get('load', '500'))
-    for r, (lab, w) in enumerate((
-            ('CH1 voltage', ttk.Combobox(setup, textvariable=vp, values=list(VPROBES), state='readonly', width=24)),
-            ('CH2 current', ttk.Combobox(setup, textvariable=co, values=list(COILS), state='readonly', width=24)),
-            ('Coil turns', ttk.Spinbox(setup, textvariable=turns, from_=1, to=10, width=6)),
-            ('Load (Ohm)', ttk.Entry(setup, textvariable=load, width=8)))):
-        ttk.Label(setup, text=lab, font=mid).grid(row=r // 2, column=(r % 2) * 2, sticky='w', padx=(0, 6), pady=3)
-        w.grid(row=r // 2, column=(r % 2) * 2 + 1, sticky='w', padx=(0, 18))
+    setup = W.QGridLayout()
+    vp, co = W.QComboBox(), W.QComboBox()
+    vp.addItems(list(VPROBES)); vp.setCurrentText(prefs.get('vprobe', 'HV probe 1000:1'))
+    co.addItems(list(COILS)); co.setCurrentText(prefs.get('coil', 'Pearson 0.1 V/A (1 MOhm)'))
+    turns = W.QSpinBox(); turns.setRange(1, 10); turns.setValue(int(prefs.get('turns', 1) or 1))
+    load = W.QLineEdit(str(prefs.get('load', '500'))); load.setMaximumWidth(100)
+    for r, (lab, w, tip) in enumerate((
+            ('CH1 voltage', vp, 'The probe on CH1. Must match the ratio printed on the HV probe.'),
+            ('CH2 current', co, 'The Pearson coil on CH2.'),
+            ('Coil turns', turns, 'How many times the ESU lead passes THROUGH the coil.'),
+            ('Load (Ohm)', load, 'The load bank setting, in ohms.'))):
+        l = W.QLabel(lab); l.setToolTip(tip); w.setToolTip(tip)
+        setup.addWidget(l, r // 2, (r % 2) * 2)
+        setup.addWidget(w, r // 2, (r % 2) * 2 + 1)
+    lay.addLayout(setup)
 
-    grid = ttk.Frame(root, padding=8)
-    grid.pack(fill='both', expand=True)
+    grid = W.QGridLayout()
     names = ['Power', 'V rms', 'I rms', 'V peak-peak', 'Frequency', 'Crest factor']
     vals = {}
     for r, n in enumerate(names):
-        ttk.Label(grid, text=n, font=mid).grid(row=r, column=0, sticky='w', padx=(0, 20))
-        vals[n] = tk.Label(grid, text='—', font=big, anchor='e', width=13)
-        vals[n].grid(row=r, column=1, sticky='e')
-    other = tk.Label(grid, text='', font=('Consolas', 12), anchor='w', justify='left', fg='#555')
-    other.grid(row=len(names), column=0, columnspan=2, sticky='w', pady=(6, 0))
+        grid.addWidget(W.QLabel(n), r, 0)
+        vals[n] = W.QLabel('—')
+        vals[n].setAlignment(QtCore.Qt.AlignRight)
+        vals[n].setStyleSheet('font-family:Consolas,monospace; font-size:28pt; font-weight:bold')   # no jitter
+        grid.addWidget(vals[n], r, 1)
+    lay.addLayout(grid)
+    other = W.QLabel('')
+    other.setStyleSheet('font-family:Consolas,monospace; color:#555')
+    lay.addWidget(other)
 
-    bar = ttk.Frame(root, padding=8)
-    bar.pack(fill='x')
-    held = tk.Label(bar, text='', font=mid)
-    held.pack(side='left')
-    note = tk.StringVar()
-    ttk.Button(bar, text='Save reading', command=lambda: save()).pack(side='right')
-    ttk.Entry(bar, textvariable=note, width=22).pack(side='right', padx=6)
-    ttk.Label(bar, text='Note (mode / setting / SN):').pack(side='right')
+    held = W.QLabel('')
+    held.setStyleSheet('font-size:14pt')
+    lay.addWidget(held)
+    bar = W.QHBoxLayout()
+    bar.addWidget(W.QLabel('Note (mode / setting / SN):'))
+    note = W.QLineEdit()
+    bar.addWidget(note, 1)
+    b_save = W.QPushButton('Save reading')
+    bar.addWidget(b_save)
+    lay.addLayout(bar)
 
     def cfg():
         try:
-            ld = float(load.get())
-            t = max(1, int(turns.get()))
+            ld = float(load.text())
         except ValueError:
-            ld, t = 0.0, 1
-        pv = VPROBES.get(vp.get(), 0.0)
-        return dict(vprobe=pv * vcal(pv), coil=COILS.get(co.get(), 0.0), turns=t,
+            ld = 0.0
+        pv = VPROBES.get(vp.currentText(), 0.0)
+        return dict(vprobe=pv * vcal(pv), coil=COILS.get(co.currentText(), 0.0), turns=turns.value(),
                     load=ld if ld > 0 else float('nan'))
 
     state = dict(last=None, when=0.0)
 
+    def setstatus(text, bg):
+        status.setText(text)
+        status.setStyleSheet('font-size:15pt; padding:8px; background:%s' % bg)
+
     def show(d):
         p = d['p']
         main = p.get('P = V·I', p.get('P = V²/R', p.get('P = I²·R')))
+        h = hookup(p, d['v'], d['i'], cfg()['load'])
+        if 'BACKWARDS' in h:
+            main = -main               # same as esu_test.metrics: the size is right, the sign is the hookup
         s1, s2 = d['v'] or {}, d['i'] or {}
         src = s1 or s2
-        vals['Power'].config(text=fmt(main, '%8.1f', 'W'))
-        vals['V rms'].config(text=fmt(s1.get('rms'), '%8.1f', 'V'))
-        vals['I rms'].config(text=fmt(s2.get('rms'), '%8.3f', 'A'))
-        vals['V peak-peak'].config(text=fmt(s1.get('pp'), '%8.0f', 'V'))
-        vals['Frequency'].config(text=fmt(src.get('freq') / 1e3 if src else None, '%8.1f', 'kHz'))
-        vals['Crest factor'].config(text=fmt(src.get('crest'), '%8.2f', ''))
-        other.config(text='   '.join('%s: %s' % (k, fmt(x, '%6.1f', 'W')) for k, x in p.items()))
+        vals['Power'].setText(fmt(main, '%8.1f', 'W'))
+        vals['V rms'].setText(fmt(s1.get('rms'), '%8.1f', 'V'))
+        vals['I rms'].setText(fmt(s2.get('rms'), '%8.3f', 'A'))
+        vals['V peak-peak'].setText(fmt(s1.get('pp'), '%8.0f', 'V'))
+        vals['Frequency'].setText(fmt(src.get('freq') / 1e3 if src else None, '%8.1f', 'kHz'))
+        vals['Crest factor'].setText(fmt(src.get('crest'), '%8.2f', ''))
+        other.setText('   '.join('%s: %s' % (k, fmt(x, '%6.1f', 'W')) for k, x in p.items()))
+        warn.setText('⚠  ' + h)
+        warn.setVisible(bool(h))
 
     def poll():
         try:
             while True:
                 kind, x = q.get_nowait()
                 if kind == 'status':
-                    status.config(text=x, bg='#fde68a' if 'connected' not in x else '#bbf7d0')
+                    setstatus(x, '#bbf7d0' if 'connected' in x else '#fde68a')
                     continue
                 clipped = any(s and s['clipped'] for s in (x['v'], x['i']))
                 if x['keyed'] and not x['ranging'] and not clipped:
                     state.update(last=x, when=time.time())
                     show(x)
-                    held.config(text='LIVE', fg='#15803d')
-                    status.config(text='Reading', bg='#bbf7d0')
+                    held.setText('LIVE'); held.setStyleSheet('font-size:14pt; color:#15803d; font-weight:bold')
+                    setstatus('Reading', '#bbf7d0')
                 elif x['keyed']:
-                    status.config(text='Clipped - adjusting range...' if clipped else 'Adjusting range...',
-                                  bg='#fde68a')
-                elif state['last']:
-                    held.config(text='HELD - last activation %d s ago' % (time.time() - state['when']),
-                                fg='#b45309')
-                    status.config(text='Waiting for activation (key the ESU)', bg='#e5e7eb')
+                    setstatus('Clipped - adjusting range...' if clipped else 'Adjusting range...', '#fde68a')
                 else:
-                    status.config(text='Waiting for activation (key the ESU)', bg='#e5e7eb')
+                    if state['last']:
+                        held.setText('HELD - last activation %d s ago' % (time.time() - state['when']))
+                        held.setStyleSheet('font-size:14pt; color:#b45309; font-weight:bold')
+                    setstatus('Waiting for activation (key the ESU)', '#e5e7eb')
         except queue.Empty:
             pass
-        root.after(100, poll)
 
     def save():
         d = state['last']
         if not d:
-            messagebox.showinfo('ESU Meter', 'Nothing to save yet - key the ESU first.')
+            W.QMessageBox.information(win, 'ESU Meter', 'Nothing to save yet - key the ESU first.')
             return
         OUT_DIR.mkdir(parents=True, exist_ok=True)
         f = OUT_DIR / 'readings.csv'
         s1, s2, c = d['v'] or {}, d['i'] or {}, cfg()
-        row = {'time': datetime.fromtimestamp(state['when']).isoformat(timespec='seconds'), 'note': note.get(),
+        row = {'time': datetime.fromtimestamp(state['when']).isoformat(timespec='seconds'), 'note': note.text(),
                'load_ohm': c['load'], 'Vrms': s1.get('rms'), 'Vpp': s1.get('pp'), 'Irms': s2.get('rms'),
                'freq_Hz': (s1 or s2).get('freq'), 'crest': (s1 or s2).get('crest'),
                **{k: d['p'].get(k) for k in ('P = V²/R', 'P = I²·R', 'P = V·I')}}
@@ -321,36 +357,35 @@ def gui():
                     w.writeheader()
                 w.writerow(row)
         except PermissionError:
-            messagebox.showerror('ESU Meter', 'Could not write %s - is it open in Excel?' % f)
+            W.QMessageBox.critical(win, 'ESU Meter', 'Could not write %s - is it open in Excel? Close it, then Save again.' % f)
             return
-        held.config(text='Saved to %s' % f, fg='#1d4ed8')
+        held.setText('Saved to %s' % f); held.setStyleSheet('font-size:14pt; color:#1d4ed8')
 
-    def on_close():
-        try:
-            PREFS.write_text(json.dumps(dict(vprobe=vp.get(), coil=co.get(), turns=turns.get(), load=load.get())))
-        except Exception:
-            pass
-        stop.set()
-        root.after(300, root.destroy)
-
+    b_save.clicked.connect(save)
     q, stop = queue.Queue(), threading.Event()
     lock = threading.Lock()
     cur = [cfg()]
 
-    def refresh_cfg():                 # tk vars may only be read on the GUI thread
+    def refresh_cfg():                 # widgets may only be read on the GUI thread
         with lock:
             cur[0] = cfg()
-        root.after(250, refresh_cfg)
 
     def get_cfg():
         with lock:
             return dict(cur[0])
 
-    refresh_cfg()
+    t1 = QtCore.QTimer(win, timeout=refresh_cfg, interval=250); t1.start()
+    t2 = QtCore.QTimer(win, timeout=poll, interval=100); t2.start()
     threading.Thread(target=worker, args=(get_cfg, q, stop), daemon=True).start()
-    root.protocol('WM_DELETE_WINDOW', on_close)
-    poll()
-    root.mainloop()
+    win.show()
+    app.exec()
+    try:
+        PREFS.write_text(json.dumps(dict(vprobe=vp.currentText(), coil=co.currentText(), turns=turns.value(),
+                                         load=load.text())))
+    except Exception:
+        pass
+    stop.set()
+    time.sleep(0.3)
 
 
 def selftest():
@@ -369,6 +404,10 @@ def selftest():
     assert next_gain(1, dict(clipped=False, pp_codes=40)) == 2       # small signal -> more sensitive
     assert next_gain(2, dict(clipped=True, pp_codes=255)) == 1
     assert next_gain(1, dict(clipped=False, pp_codes=200)) == 1      # would clip at x2: stay
+    v, i, si = s['v'], s['v'] / R, dict(s, rms=s['rms'] / R)
+    assert hookup(powers(v, i, R), s, si, R) == ''                    # correct hookup: silent
+    assert 'BACKWARDS' in hookup(powers(v, -i, R), s, si, R)           # coil the wrong way round
+    assert 'V/I' in hookup(powers(v, i / 3, R), s, dict(si, rms=si['rms'] / 3), R)   # turns/ratio/swap
     assert fmt(3.14159, '%8.1f', 'W') == '     3.1 W  ' and len(fmt(None, '%8.1f', 'W')) == len(fmt(1234.5, '%8.1f', 'W'))
     print('selftest OK')
 

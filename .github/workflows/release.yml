@@ -1,7 +1,8 @@
 name: build-exe
 
-# Builds the Windows GUI exe on a clean runner and attaches it to a Release.
-# Push a tag like v1.0.0 to cut a release; or run manually to get a downloadable artifact.
+# Builds BOTH Windows exes with the same .bat files a person runs by hand (one source of truth),
+# and attaches them to a Release. Push a tag like v2.0.0 to cut a release; or run it manually
+# (Actions tab > build-exe > Run workflow) to get the exes as a downloadable artifact.
 on:
   push:
     tags: ['v*']
@@ -19,32 +20,31 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Install deps
-        run: pip install -r requirements.txt libusb-package pyinstaller
+      - name: Build esu_test.exe (wizard, DSO2C50 + 6022BE)
+        shell: cmd
+        run: build.bat
 
-      - name: Fetch bundled libusb-1.0.dll
-        run: python -c "import libusb_package,glob,os,shutil,sys; f=glob.glob(os.path.join(os.path.dirname(libusb_package.__file__),'**','libusb-1.0.dll'),recursive=True); shutil.copy(f[0],'.') if f else sys.exit('libusb-1.0.dll not found')"
+      - name: Build esu_meter.exe (6022BE live meter)
+        shell: cmd
+        run: build_meter.bat
 
-      - name: Build one-file exe
-        run: pyinstaller --onefile --windowed --collect-all pyvisa --collect-all pyvisa_py --collect-all usb --add-binary "libusb-1.0.dll;." esu_test.py
-
-      - name: Attach exe to the Release (on tag)
+      - name: Attach exes to the Release (on tag)
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/esu_test.exe
+          files: |
+            dist/esu_test.exe
+            dist/esu_meter.exe
+            docs/ESU-Tester-Guide.pdf
           body: |
-            **Prebuilt Windows GUI — download `esu_test.exe` below.**
-
-            One-time setup per PC:
-            1. Scope: **Utility → I/O → USB Device = Computer/USBTMC**.
-            2. Bind the scope's USBTMC interface to **WinUSB** with [Zadig](https://zadig.akeo.ie/).
-
-            Then double-click `esu_test.exe`. See the README for bench wiring and scaling constants.
+            **Download `esu_test.exe` (the test wizard) and/or `esu_meter.exe` (live V / A / W).**
+            Read `ESU-Tester-Guide.pdf` first. One-time driver setup is in section 1.
 
       - name: Upload artifact (manual runs, no tag)
         if: ${{ !startsWith(github.ref, 'refs/tags/') }}
         uses: actions/upload-artifact@v4
         with:
-          name: esu_test-exe
-          path: dist/esu_test.exe
+          name: esu-exes
+          path: |
+            dist/esu_test.exe
+            dist/esu_meter.exe
