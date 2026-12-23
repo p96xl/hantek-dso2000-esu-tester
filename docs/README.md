@@ -9,7 +9,7 @@ Read the documents in this order. Each one is short.
 |---|---|---|
 | 1 | [Setup](01-setup.md) | You use a new PC, or the program does not find the scope. |
 | 2 | [Reference files](02-reference-files.md) | You must test a machine model that has no profile yet. |
-| 3 | [Run a test](03-running-a-test.md) | You test an ESU. **Most people only need this one.** |
+| 3 | [Run a test](03-running-a-test.md) | You test an ESU. **Most people only need this one.** Section 3.7 explains every button. |
 | 4 | [Troubleshooting](04-troubleshooting.md) | A number looks wrong, or a yellow warning shows. |
 | 5 | [Live meter (V / A / W)](05-live-meter.md) | You only want to see the output live. You do not need a report. |
 | 6 | [Maintainers](06-maintainers.md) | You must change the program or build a new exe. |
