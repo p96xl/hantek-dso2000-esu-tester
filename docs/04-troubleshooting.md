@@ -24,8 +24,8 @@ Check the hookup before you write FAIL.
 |---|---|---|
 | "SCOPE NOT FOUND" | Scope off, cable out, or wrong USB mode. | 1. Turn the scope on. 2. Check the USB cable (square port on the back). 3. DSO2C50: **Utility > I/O > USB Device = Computer**. |
 | "SCOPE NOT FOUND" on a new PC | No driver. | Do [Setup](01-setup.md) 1.2 or 1.3. |
-| "ANOTHER PROGRAM HAS THE SCOPE" | ESU Meter, OpenHantek, PulseView, or a second copy of this program is open. | Close the other program. Only one program can use the scope. |
-| "the Live tab is using the scope" | Live view is running. | Tab 4: click **Stop**. |
+| "ANOTHER PROGRAM HAS THE SCOPE" | OpenHantek, PulseView, an old `esu_meter.exe`, or a second copy of this program is open. | Close the other program. Only one program can use the scope. |
+| "The scope is in use (Live tab or Probe comp)" | Live view is running. | Tab 3: click **Stop**. |
 | "THE SCOPE STOPPED ANSWERING" | USB link stuck. | Disconnect the USB cable. Wait 5 s. Connect it. Click **START test**. |
 | Strange numbers after a crash (example: 4000 V/div, 12 kV) | Old replies are stuck in the scope. | Disconnect and connect the USB cable. The program clears the scope when it connects. |
 | 6022BE: "Plug in the Hantek 6022BE" but it is connected | PulseView firmware is in the scope. | Disconnect the 6022BE. Connect it again. |
@@ -41,7 +41,7 @@ Check the hookup before you write FAIL.
 | "current was UPSIDE DOWN" or "CURRENT IS BACKWARDS" | The Pearson coil is turned the wrong way, **or** the HV probe tip and ground clip are swapped. | Turn the coil around, or swap tip and clip. The watts shown are corrected, but fix the hookup. |
 | "the three power numbers DISAGREE" + "REAL part matches the profile" | The load is correct. The voltage path has reactance (probe compensation, long leads). | The v·i number is correct. Make the leads short. 6022BE: do **Probe comp**. |
 | "the three power numbers DISAGREE" + "REAL part is X ohm, not Y" | Hookup or setup is wrong. | Do the checks in 4.0, in order. The most common: **CH1 and CH2 swapped**, then **CH1 probe ratio**, then **coil turns**, then **load bank setting**. |
-| "V/I = X Ohm but Load says Y Ohm" (ESU Meter) | Same as above. | Same as above. |
+| "V/I = X Ω but Load says Y Ω" (Live meter) | Same as above. | Same as above. Also check **Load Ω** on tab 3. |
 | "envelope varies NN% across this capture" | A modulated mode was captured as direct. | Set that mode to **ENVELOPE** in the profile (tab 1). Re-read the row. |
 | "burst N DISCARDED" | You released the pedal too early. | Hold the pedal until the banner goes **red**. |
 | "CHn UNDER-RANGED" | The signal is too small on the scope. The reading is too **high**. | Re-read the row (the next try uses a better range). If it shows again, put more turns of the lead through the coil and type the new number in **Coil turns**. |

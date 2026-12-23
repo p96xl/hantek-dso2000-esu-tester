@@ -85,5 +85,3 @@ The columns:
 - The mode name on the front panel and in the manual can be different. Use the front-panel name.
 - You can test settings that are not in the table. The program interpolates between rows.
   It does **not** grade settings outside the table.
-- The spec load is a load you cannot make (example: 75 Ω)? Use tab **3. Load convert**.
-  It writes a new profile at a load you can make. Read the red text on that tab before you use it.

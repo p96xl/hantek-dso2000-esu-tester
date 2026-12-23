@@ -11,17 +11,21 @@ Read the documents in this order. Each one is short.
 | 2 | [Reference files](02-reference-files.md) | You must test a machine model that has no profile yet. |
 | 3 | [Run a test](03-running-a-test.md) | You test an ESU. **Most people only need this one.** |
 | 4 | [Troubleshooting](04-troubleshooting.md) | A number looks wrong, or a yellow warning shows. |
-| 5 | [ESU Meter (live V / A / W)](05-esu-meter.md) | You only want to see the output live. You do not need a report. |
+| 5 | [Live meter (V / A / W)](05-live-meter.md) | You only want to see the output live. You do not need a report. |
 | 6 | [Maintainers](06-maintainers.md) | You must change the program or build a new exe. |
 
 A printable copy of all six is in [ESU-Tester-Guide.pdf](ESU-Tester-Guide.pdf).
+In the program, click **Help** on the toolbar to open it.
 
-## The two programs
+## The program
 
-| Program | Scope | What it does |
-|---|---|---|
-| `esu_test.exe` | DSO2C50 **or** 6022BE | Walks you through every mode and setting. It grades each point PASS/FAIL. It makes a PDF report. |
-| `esu_meter.exe` | 6022BE only | Shows power, volts, amps and frequency live. It makes no PASS/FAIL. |
+There is one program: `esu_test.exe`. It works with the Hantek DSO2C50 **and** the 6022BE.
+
+| Tab | What it does |
+|---|---|
+| 1. Machine profile | Make or open the spec for one machine model. |
+| 2. Run | Walks you through every mode and setting. Grades each point PASS/FAIL. Makes a PDF report. |
+| 3. Live meter | Shows watts, volts, amps and frequency live, with a graph. No PASS/FAIL. |
 
 ## Words used in this guide
 

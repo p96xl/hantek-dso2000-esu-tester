@@ -1,8 +1,8 @@
 name: build-exe
 
-# Builds BOTH Windows exes with the same .bat files a person runs by hand (one source of truth),
-# and attaches them to a Release. Push a tag like v2.0.0 to cut a release; or run it manually
-# (Actions tab > build-exe > Run workflow) to get the exes as a downloadable artifact.
+# Builds the Windows exe with the same build.bat a person runs by hand (one source of truth),
+# and attaches it and the PDF guide to a Release. Push a tag like v2.0.0 to cut a release; or run it manually
+# (Actions tab > build-exe > Run workflow) to get the exe as a downloadable artifact.
 on:
   push:
     tags: ['v*']
@@ -20,13 +20,9 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Build esu_test.exe (wizard, DSO2C50 + 6022BE)
+      - name: Build esu_test.exe (wizard + live meter, DSO2C50 and 6022BE)
         shell: cmd
         run: build.bat
-
-      - name: Build esu_meter.exe (6022BE live meter)
-        shell: cmd
-        run: build_meter.bat
 
       - name: Attach exes to the Release (on tag)
         if: startsWith(github.ref, 'refs/tags/')
@@ -34,17 +30,14 @@ jobs:
         with:
           files: |
             dist/esu_test.exe
-            dist/esu_meter.exe
             docs/ESU-Tester-Guide.pdf
           body: |
-            **Download `esu_test.exe` (the test wizard) and/or `esu_meter.exe` (live V / A / W).**
-            Read `ESU-Tester-Guide.pdf` first. One-time driver setup is in section 1.
+            **Download `esu_test.exe`.** It is the test wizard and the live V / A / W meter (tab 3).
+            Read `ESU-Tester-Guide.pdf` first (also under Help in the program). One-time driver setup is in section 1.
 
       - name: Upload artifact (manual runs, no tag)
         if: ${{ !startsWith(github.ref, 'refs/tags/') }}
         uses: actions/upload-artifact@v4
         with:
           name: esu-exes
-          path: |
-            dist/esu_test.exe
-            dist/esu_meter.exe
+          path: dist/esu_test.exe

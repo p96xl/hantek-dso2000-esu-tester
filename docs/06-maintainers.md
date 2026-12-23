@@ -9,11 +9,10 @@ You need basic Python. You do not need to know Qt.
 |---|---|---|
 | `esu_test.py` | **All** measurement, scope, grading, profile and report code. Also the command line. | A number, a scope command, or a file format must change. |
 | `esu_wizard.py` | Only the wizard **window** (Qt / PySide6). It calls functions in `esu_test.py`. | A button, a label, a check before Start, a message. |
-| `esu_meter.py` | The ESU Meter: 6022BE USB driver code, maths **and** its window. | The live meter must change. |
+| `esu_meter.py` | Hantek 6022BE USB driver code and channel maths. (Its old window, `esu_meter.exe`, is now tab 3 of the wizard.) | The 6022BE must change. |
 | `esu_live.py` | Command-line live view (DSO2C50). | Rarely. |
 | `build.bat` | Builds `dist\esu_test.exe`. **Only** source of truth for the build. | A new library is needed. |
-| `build_meter.bat` | Builds `dist\esu_meter.exe`. | Same. |
-| `.github/workflows/release.yml` | Runs both `.bat` files on GitHub and attaches the exes to a Release. | Rarely. |
+| `.github/workflows/release.yml` | Runs `build.bat` on GitHub and attaches the exe and the PDF to a Release. | Rarely. |
 | `refs/README.md` | Profile format (for engineers). | A profile column is added. |
 | `refs/dso2c50-scpi-commands.md` | Which DSO2C50 SCPI commands work and which lie. | You find a new scope quirk. |
 | `docs/` | This guide. | Anything a technician sees changes. |
@@ -26,7 +25,6 @@ Read "The parts that were actually hard" before you change any measurement code.
 ```
 pip install -r requirements.txt
 python esu_test.py            # the wizard
-python esu_meter.py           # the meter
 python esu_test.py --help     # every command-line mode
 ```
 
@@ -36,27 +34,27 @@ No scope is needed.
 
 ```
 python esu_test.py --demo        # must end with "demo OK"
-python esu_meter.py --selftest   # must print "selftest OK"
+python esu_meter.py              # must print "selftest OK"
 ```
 
-`build.bat` runs `--demo` and `build_meter.bat` runs `--selftest`. A failed test stops the build.
+`build.bat` runs both. A failed test stops the build.
 If you change measurement code, add one `assert` to `demo()` (in `esu_test.py`) that fails when your change breaks.
 
-## 6.4 Build the exes
+## 6.4 Build the exe
 
 **On your PC (Windows):**
 
 1. Install Python 3.12 or 3.13 from python.org. Select "Add to PATH".
 2. Open a Command Prompt in the repository folder.
 3. Type `build.bat`. Wait (5–10 minutes the first time).
-4. Type `build_meter.bat`.
-5. The exes are in `dist\`.
+4. The exe is `dist\esu_test.exe`. The PDF guide is inside it (toolbar: **Help**).
+   Remake the PDF (6.5) **before** you build if you changed the docs.
 
 **On GitHub (no Python needed):**
 
 1. Push a tag: `git tag v2.0.1` then `git push origin v2.0.1`.
-2. GitHub builds both exes and makes a Release with them and the PDF guide.
-3. Or: **Actions** tab > **build-exe** > **Run workflow**. The exes are in the run's artifacts.
+2. GitHub builds the exe and makes a Release with it and the PDF guide.
+3. Or: **Actions** tab > **build-exe** > **Run workflow**. The exe is in the run's artifacts.
 
 ## 6.5 Remake the PDF guide
 

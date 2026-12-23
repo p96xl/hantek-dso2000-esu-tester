@@ -17,7 +17,8 @@ import contextlib, os, queue, threading, time, traceback, types
 
 from PySide6 import QtCore, QtGui, QtWidgets as W
 
-DOCS_URL = 'https://github.com/p96xl/hantek-dso2000-esu-tester/tree/main/docs'
+GUIDE_URL = 'https://github.com/p96xl/hantek-dso2000-esu-tester/blob/main/docs/ESU-Tester-Guide.pdf'
+READINGS = os.path.join(os.path.expanduser('~'), 'Documents', 'ESU Test', 'live_readings.csv')
 
 # Colour, not wording, is what a tech reads from across the bench -- the ESU is usually on a
 # different table from the PC. Green = key it, red = let go, blue = do not move.
@@ -146,7 +147,6 @@ class Wizard(W.QMainWindow):
         self.setCentralWidget(self.nb)
         self.tab_profile()
         self.tab_run()
-        self.tab_convert()
         self.tab_live()
         self.prender()
         self.ldraw()
@@ -205,7 +205,22 @@ class Wizard(W.QMainWindow):
                           "Hantek 6022BE only: compensate the HV probe on the CAL square")
         tb.addSeparator()
         act("Help", sp.SP_DialogHelpButton,
-            lambda: QtGui.QDesktopServices.openUrl(QtCore.QUrl(DOCS_URL)), "Open the guide in the browser")
+            self.help, "Open the guide (PDF)")
+
+    def help(self):
+        """Open the PDF guide that ships inside the exe (build.bat --add-data). A onefile exe unpacks
+        to a temp folder that is deleted on exit, so copy it out first; no copy -> the online one."""
+        import shutil, sys, tempfile
+        here = getattr(sys, '_MEIPASS', os.path.dirname(os.path.abspath(__file__)))
+        src = os.path.join(here, 'docs', 'ESU-Tester-Guide.pdf')
+        try:
+            dst = os.path.join(tempfile.gettempdir(), 'ESU-Tester-Guide.pdf')
+            shutil.copyfile(src, dst)
+            ok = QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(dst))
+        except OSError:
+            ok = False
+        if not ok:
+            QtGui.QDesktopServices.openUrl(QtCore.QUrl(GUIDE_URL))
 
     def buttons(self):
         """Grey out what cannot be pressed right now -- the cheapest idiot-proofing there is."""
@@ -318,7 +333,6 @@ class Wizard(W.QMainWindow):
         # A row with no spec cannot be graded: colour it so it is seen before the run, not after.
         fill(self.ptv, rows, [None if r['expected_W'] or not r['setting'] else '#ffe0b2' for r in S.rows])
         self.rsync()
-        self.crefresh()
         self.buttons()
 
     def set_env(self, on):
@@ -899,154 +913,27 @@ class Wizard(W.QMainWindow):
         S.thread.join(2)
         self.buttons()
 
-    # ---------------------------------------------------------------- tab 3: load convert
-    def tab_convert(self):
-        e = self.e
-        cf = W.QWidget()
-        self.nb.addTab(cf, " 3. Load convert ")
-        lay = W.QVBoxLayout(cf)
-        t = W.QLabel("Restate a spec written for an oddball load at a load your bank can build. "
-                     "Source = the profile open on tab 1.")
-        t.setWordWrap(True); lay.addWidget(t)
-        self.c_src = W.QLabel("(no profile open)"); self.c_src.setStyleSheet("color:#666"); lay.addWidget(self.c_src)
-        mid = W.QGridLayout()
-        mid.addWidget(W.QLabel("Mode(s) to convert"), 0, 0)
-        self.c_modes = W.QListWidget(); self.c_modes.setSelectionMode(W.QAbstractItemView.ExtendedSelection)
-        self.c_modes.setMaximumWidth(300)
-        mid.addWidget(self.c_modes, 1, 0, len(e.LOAD_MODELS) + 1, 1)
-        mid.addWidget(W.QLabel("Convert to Ω"), 0, 1)
-        self.c_r = W.QLineEdit(); self.c_r.setMaximumWidth(90); mid.addWidget(self.c_r, 0, 2)
-        self.c_model = W.QButtonGroup(self)
-        for i, (k, lbl, _) in enumerate(e.LOAD_MODELS):
-            rb = W.QRadioButton(lbl); rb.setProperty('k', k)
-            rb.setChecked(k == 'regulated')
-            self.c_model.addButton(rb)
-            mid.addWidget(rb, 1 + i, 1, 1, 3)
-        self.c_model.buttonClicked.connect(lambda _b: self.crender())
-        mid.addWidget(W.QLabel("R:W points"), len(e.LOAD_MODELS) + 1, 1)
-        self.c_curve = W.QLineEdit(); mid.addWidget(self.c_curve, len(e.LOAD_MODELS) + 1, 2, 1, 2)
-        lay.addLayout(mid)
-        self.c_note = W.QLabel(""); self.c_note.setWordWrap(True); lay.addWidget(self.c_note)
-        self.c_warn = W.QLabel(""); self.c_warn.setWordWrap(True); self.c_warn.setStyleSheet("color:#a51c1c")
-        lay.addWidget(self.c_warn)
-        self.ctv = table(['Mode', 'Setting', 'Spec as written', 'Restated', '×'], (110, 80, 240, 240, 70))
-        lay.addWidget(self.ctv, 1)
-        b = W.QPushButton("Write converted profile…"); b.clicked.connect(self.cwrite)
-        lay.addWidget(b, 0, QtCore.Qt.AlignRight)
-        self.c_modes.itemSelectionChanged.connect(self.crender)
-        self.c_r.textChanged.connect(lambda _t: self.crender())
-        self.c_curve.textChanged.connect(lambda _t: self.crender())
+    # ---------------------------------------------------------------- tab 3: live
+    # The old ESU Meter, merged in: big V / A / W numbers over a watts-vs-time graph, for either
+    # scope. A meter, not a test -- nothing here is graded into the report.
+    VALS = (('Power', 'W'), ('V rms', 'V'), ('I rms', 'A'), ('V peak-peak', 'V'), ('Frequency', 'kHz'), ('Load seen', 'Ω'))
 
-    def cmodel(self):
-        return self.c_model.checkedButton().property('k')
-
-    def cpicked(self):
-        """Selected mode names, read from the parallel list -- a mode name may contain spaces."""
-        return [self.S.cnames[self.c_modes.row(it)] for it in self.c_modes.selectedItems()
-                if self.c_modes.row(it) < len(self.S.cnames)]
-
-    def crefresh(self):
-        """Mode list + source label follow whatever tab 1 has open."""
-        e, S = self.e, self.S
-        keep = set(self.cpicked())
-        self.c_modes.blockSignals(True)
-        self.c_modes.clear()
-        loads = {}
-        for r in S.rows:
-            loads.setdefault(r['mode'], set()).add(r['load_ohm'])
-        S.cnames = [m for m, _ in sorted(loads.items())]
-        for m in S.cnames:
-            it = W.QListWidgetItem(f"{m}   ({', '.join(f'{e.g(x)}Ω' for x in sorted(loads[m]))})")
-            self.c_modes.addItem(it)
-            it.setSelected(m in keep)
-        self.c_modes.blockSignals(False)
-        self.c_src.setText((S.path or "(unsaved profile on tab 1)") if S.rows else "(no profile open)")
-        self.crender()
-
-    def crender(self):
-        e, S = self.e, self.S
-        self.ctv.setRowCount(0)
-        self.c_warn.setText("")
-        picked, model = self.cpicked(), self.cmodel()
-        self.c_note.setText(next(d for k, _, d in e.LOAD_MODELS if k == model))
-        if not picked or not self.c_r.text().strip():
-            return
-        try:
-            target = float(self.c_r.text())
-            curve = e.parse_curve(self.c_curve.text()) if model == 'curve' else None
-            rows = e.convert_rows(S.rows, picked, target, model, curve)
-        except (ValueError, ZeroDivisionError, KeyError) as x:
-            return self.c_warn.setText(str(x))
-        # Show what EVERY model says, so the size of the assumption is on screen next to the answer.
-        srcs = sorted({r['load_ohm'] for r in S.rows if r['mode'] in set(picked) and r['load_ohm'] != target})
-        spread, worst = [], 1.0
-        for rs in srcs:
-            fs = {k: e.load_factor(k, rs, target) for k, _, _ in e.LOAD_MODELS if k != 'curve'}
-            spread.append(f"{e.g(rs)}Ω→{e.g(target)}Ω: " + " · ".join(f"{k} ×{v:.3f}" for k, v in fs.items()))
-            worst = max(worst, max(fs.values()) / min(fs.values()))
-        if not spread:
-            return
-        msg = "every model at this load — " + "   |   ".join(spread)
-        if worst > 1.05:
-            msg += (f"\nThe models disagree by {100 * (worst - 1):.0f}%, which is more than any tolerance you "
-                    "are grading against. Read the manual's power-vs-load diagram for this mode and use "
-                    "'curve', or measure one setting at both loads on a known-good unit — do not guess.")
-        self.c_warn.setText(msg)
-        out = []
-        for a, b in zip(S.rows, rows):
-            if a['load_ohm'] == b['load_ohm'] and a['expected_W'] == b['expected_W']:
-                continue
-            la, ha = e.band_to('minmax', a['expected_W'], a['tol_pct'])
-            lb, hb = e.band_to('minmax', b['expected_W'], b['tol_pct'])
-            out.append((b['mode'], e.g(b['setting']), f"{la:.4g} – {ha:.4g} W @ {e.g(a['load_ohm'])}Ω",
-                        f"{lb:.4g} – {hb:.4g} W @ {e.g(b['load_ohm'])}Ω",
-                        f"{(b['expected_W'] / a['expected_W']) if a['expected_W'] else 1:.3f}"))
-        fill(self.ctv, out)
-
-    def cwrite(self):
-        e, S = self.e, self.S
-        picked = self.cpicked()
-        if not S.rows or not picked:
-            return self.info("Convert", "Open a profile on tab 1 and pick the mode(s).")
-        mdl = self.cmodel()
-        try:
-            target = float(self.c_r.text())
-            curve = e.parse_curve(self.c_curve.text()) if mdl == 'curve' else None
-            rows = e.convert_rows(S.rows, picked, target, mdl, curve)
-        except (ValueError, ZeroDivisionError) as x:
-            return self.err("Convert", str(x))
-        base = os.path.splitext(os.path.basename(S.path))[0] if S.path else (self.model() or 'machine')
-        start = os.path.join(os.path.dirname(S.path) if S.path else e.prefs().get('profile_dir', ''),
-                             f"{e.profile_slug(base)}-{e.g(target)}ohm.csv")
-        p, _ = W.QFileDialog.getSaveFileName(self, "Write converted profile", start, "Machine profile (*.csv)")
-        if not p:
-            return
-        # The note rides in the model column, so every report off this profile says it is derived.
-        note = f"{self.model() or base} [{'+'.join(picked)} spec restated at {e.g(target)} ohm, {mdl} model]"
-        try:
-            e.save_profile(p, note, rows, self.style_())
-        except (OSError, UnicodeError) as x:
-            return self.err("Convert", f"Could not write {p}\n\n{x}")
-        if self.ask("Converted", f"{p}\n\nOpen it on tab 1 now?"):
-            S.rows, S.meas, S.cursor, S.last, S.dirty = rows, {}, None, -1, False
-            self.e_model.setText(note)
-            self.setpath(p)
-            self.prender()
-            self.nb.setCurrentWidget(self.pf)
-
-    # ---------------------------------------------------------------- tab 4: live
-    # A plotter, not a test: watts over time while the tech turns the knob. Nothing is graded
-    # into the results. Same reading as `python esu_live.py`.
     def tab_live(self):
         lf = W.QWidget()
-        self.nb.addTab(lf, " 4. Live ")
+        self.nb.addTab(lf, " 3. Live meter ")
         lay = W.QVBoxLayout(lf)
         bar = W.QHBoxLayout()
-        bar.addWidget(W.QLabel("Band (W, optional)  min"))
-        self.l_lo = W.QLineEdit(); self.l_lo.setMaximumWidth(80); bar.addWidget(self.l_lo)
+        bar.addWidget(W.QLabel("Load Ω"))
+        self.l_load = W.QLineEdit(str(self.e.prefs().get('live_load', '500'))); self.l_load.setMaximumWidth(80)
+        self.l_load.setToolTip("The load bank setting. Used for the V²/R and I²·R numbers and the hookup check.")
+        bar.addWidget(self.l_load)
+        bar.addWidget(W.QLabel("   Band W (optional)  min"))
+        self.l_lo = W.QLineEdit(); self.l_lo.setMaximumWidth(70); bar.addWidget(self.l_lo)
         bar.addWidget(W.QLabel("max"))
-        self.l_hi = W.QLineEdit(); self.l_hi.setMaximumWidth(80); bar.addWidget(self.l_hi)
-        bar.addWidget(W.QLabel("   Coil turns + scope come from tab 2.   ~3 s per reading."))
+        self.l_hi = W.QLineEdit(); self.l_hi.setMaximumWidth(70); bar.addWidget(self.l_hi)
+        n = W.QLabel("   Scope, probe and coil turns: tab 2.")
+        n.setStyleSheet("color:#666")
+        bar.addWidget(n)
         bar.addStretch()
         self.l_start = W.QPushButton("▶  Start live view"); self.l_start.clicked.connect(self.lstart)
         self.l_stop = W.QPushButton("■  Stop"); self.l_stop.clicked.connect(self.lstop)
@@ -1054,18 +941,83 @@ class Wizard(W.QMainWindow):
             b.setMinimumHeight(48); b.setStyleSheet("font-size:13pt; font-weight:bold")
             bar.addWidget(b)
         lay.addLayout(bar)
+
         self.l_txt = W.QLabel("press Start live view, then key the ESU")
         self.l_txt.setAlignment(QtCore.Qt.AlignCenter)
-        self.l_txt.setStyleSheet("font-size:30pt; font-weight:bold; color:#4a4a4a")
-        self.l_sub = W.QLabel(""); self.l_sub.setAlignment(QtCore.Qt.AlignCenter)
-        self.l_sub.setStyleSheet("font-size:13pt")
-        self.l_cv = Plot(960, 440, '#101418')
+        self.lstate("press Start live view, then key the ESU", '#4a4a4a')
+        lay.addWidget(self.l_txt)
+        self.l_warn = W.QLabel("")
+        self.l_warn.setWordWrap(True)
+        self.l_warn.setStyleSheet("background:#ffd24a; color:#3a2a00; font-size:13pt; font-weight:bold; padding:8px")
+        self.l_warn.hide()
+        lay.addWidget(self.l_warn)
+
+        grid = W.QGridLayout()
+        self.l_vals = {}
+        for k, (name, _u) in enumerate(self.VALS):
+            cap = W.QLabel(name); cap.setStyleSheet("color:#555; font-size:12pt")
+            val = W.QLabel("—"); val.setAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
+            big = 34 if name == 'Power' else 24
+            val.setStyleSheet(f"font-family:Consolas,monospace; font-size:{big}pt; font-weight:bold")   # no jitter
+            r, c = divmod(k, 3)
+            grid.addWidget(cap, 2 * r, c); grid.addWidget(val, 2 * r + 1, c)
+            self.l_vals[name] = val
+        lay.addLayout(grid)
+        self.l_sub = W.QLabel("")
+        self.l_sub.setStyleSheet("font-family:Consolas,monospace; color:#555")
+        lay.addWidget(self.l_sub)
+
+        sv = W.QHBoxLayout()
+        sv.addWidget(W.QLabel("Note (mode / setting / S/N):"))
+        self.l_note = W.QLineEdit(); sv.addWidget(self.l_note, 1)
+        b = W.QPushButton("Save reading"); b.setMinimumHeight(44); b.setStyleSheet("font-size:13pt; font-weight:bold")
+        b.setToolTip("Adds the numbers on screen to Documents\\ESU Test\\live_readings.csv (opens in Excel)")
+        b.clicked.connect(self.lsave)
+        sv.addWidget(b)
+        lay.addLayout(sv)
+
+        self.l_cv = Plot(960, 280, '#101418')
         self.l_cv.draw = self.ldraw_paint
-        for w in (self.l_txt, self.l_sub):
-            lay.addWidget(w)
         lay.addWidget(self.l_cv, 1)
         for w in (self.l_lo, self.l_hi):
             w.textChanged.connect(lambda _t: (setattr(self.S, 'lb', self.lband()), self.ldraw()))
+        self.S.llast, self.S.lwhen = None, 0.0
+
+    def lstate(self, text, color):
+        self.l_txt.setText(text)
+        self.l_txt.setStyleSheet(f"font-size:26pt; font-weight:bold; color:{color}")
+
+    def lload(self):
+        try:
+            x = float(self.l_load.text())
+            return x if x > 0 else float('nan')
+        except ValueError:
+            return float('nan')
+
+    def lsave(self):
+        """One row per click, appended. The numbers are the LAST keyed reading, so it works after
+        the pedal is released (the screen says HELD)."""
+        import csv, datetime
+        S, r = self.S, self.S.llast
+        if not r:
+            return self.info("Save reading", "Nothing to save yet. Start live view and key the ESU first.")
+        load = self.lload()
+        row = {'time': datetime.datetime.fromtimestamp(S.lwhen).isoformat(timespec='seconds'),
+               'note': self.l_note.text(), 'scope': self.sbox.currentText(), 'load_ohm': load,
+               'P_VxI_W': r['w'], 'P_V2R_W': r['vrms'] ** 2 / load, 'P_I2R_W': r['irms'] ** 2 * load,
+               'Vrms': r['vrms'], 'Vpp': r['vpp'], 'Irms': r['irms'], 'freq_Hz': r.get('freq'),
+               'crest': r.get('crest'), 'ohm_seen': r['ohm']}
+        try:
+            os.makedirs(os.path.dirname(READINGS), exist_ok=True)
+            new = not os.path.exists(READINGS)
+            with open(READINGS, 'a', newline='', encoding='utf-8-sig') as fh:
+                w = csv.DictWriter(fh, fieldnames=list(row))
+                if new:
+                    w.writeheader()
+                w.writerow(row)
+        except OSError as x:
+            return self.err("Save reading", f"Could not write {READINGS}\n(is it open in Excel? Close it, then Save again.)\n\n{x}")
+        self.l_sub.setText(f"Saved to {READINGS}")
 
     def lband(self):
         try:
@@ -1097,19 +1049,33 @@ class Wizard(W.QMainWindow):
             p.setBrush(QtGui.QColor('#ffd24a')); p.setPen(QtCore.Qt.NoPen); p.drawEllipse(pts[-1], 4, 4)
 
     def lshow(self, r):
+        from esu_meter import fmt
         S = self.S
-        S.lw = (S.lw + [r['w'] if r['on'] else None])[-120:]    # ~6 minutes at ~3 s a reading
         if r['on']:
-            arrow = {'UP': '▲ ', 'DOWN': '▼ ', 'same': '= '}.get(r['trend'], '')
+            load = self.lload()
+            h = self.e.hookup(r['w'], r['vrms'], r['irms'], load)
+            if 'BACKWARDS' in h:
+                r = dict(r, w=-r['w'])     # same as metrics(): the size is right, the sign is the hookup
+            self.l_warn.setText("⚠  " + h); self.l_warn.setVisible(bool(h))
+            S.llast, S.lwhen = r, time.time()
+            arrow = {'UP': '▲ ', 'DOWN': '▼ '}.get(r['trend'], '')
             col = {'LOW': '#c0392b', 'HIGH': '#c0392b', 'OK': '#12802f'}.get(r['grade'], '#0b4f9e')
-            self.l_txt.setText(f"{arrow}{r['w']:.2f} W   {r['grade']}")
-            self.l_txt.setStyleSheet(f"font-size:30pt; font-weight:bold; color:{col}")
-            self.l_sub.setText(f"{r['vrms']:.1f} Vrms   {r['irms']:.3f} A   {r['ohm']:.0f} Ω"
-                               + ("   RAILED, re-ranging" if r['railed'] else ""))
+            self.lstate(f"LIVE   {arrow}{r['grade']}" + ("   (re-ranging)" if r['railed'] else ""), col)
+            f = r.get('freq')
+            for name, x, spec in (('Power', r['w'], '%8.1f'), ('V rms', r['vrms'], '%8.1f'),
+                                  ('I rms', r['irms'], '%8.3f'), ('V peak-peak', r['vpp'], '%8.0f'),
+                                  ('Frequency', f / 1e3 if f else None, '%8.1f'), ('Load seen', r['ohm'], '%8.0f')):
+                self.l_vals[name].setText(fmt(x, spec, dict(self.VALS)[name]))
+            self.l_sub.setText(f"Power three ways:   V²/R {fmt(r['vrms'] ** 2 / load, '%7.1f', 'W')}"
+                               f"   I²·R {fmt(r['irms'] ** 2 * load, '%7.1f', 'W')}   V·I {fmt(r['w'], '%7.1f', 'W')}"
+                               "      (they must agree; if not, see the yellow strip)"
+                               + ("".join("   · " + b for b in r['bounds'])))
+        elif S.llast:
+            self.lstate(f"HELD — last activation {time.time() - S.lwhen:.0f} s ago   (key the ESU)", '#b45309')
         else:
-            self.l_txt.setText("no output")
-            self.l_txt.setStyleSheet("font-size:30pt; font-weight:bold; color:#4a4a4a")
+            self.lstate("no output — key the ESU", '#4a4a4a')
             self.l_sub.setText(f"CH1 {r['vpp']:.3g} Vpp at {r['vs']:g} V/div   CH2 {r['ipp']:.3g} Vpp at {r['is']:g} V/div")
+        S.lw = (S.lw + [r['w'] if r['on'] else None])[-120:]    # ~6 minutes at ~3 s a reading
         self.ldraw()
 
     def lworker(self, turns, is6022, probe):
@@ -1144,8 +1110,12 @@ class Wizard(W.QMainWindow):
                 raise ValueError
         except ValueError:
             return self.err("Live", "Coil turns on tab 2 must be a whole number 1–10.")
-        S.lstop, S.lw, S.lb = False, [], self.lband()
-        self.l_txt.setText("connecting…")
+        if self.lload() != self.lload():
+            return self.err("Live", "Type the load bank setting in Load Ω (a number above 0).")
+        self.e.prefs(live_load=self.l_load.text().strip())
+        S.lstop, S.lw, S.lb, S.llast = False, [], self.lband(), None
+        self.l_warn.hide()
+        self.lstate("connecting…", '#4a4a4a')
         S.lthread = threading.Thread(target=self.lworker, daemon=True,
                                      args=(turns, self.sbox.currentText() == 'Hantek 6022BE',
                                            self.e.HV_PROBES_6022[self.hbox.currentText()]))
@@ -1154,7 +1124,7 @@ class Wizard(W.QMainWindow):
 
     def lstop(self):
         self.S.lstop = True
-        self.l_txt.setText("stopping…")
+        self.lstate("stopping…", '#4a4a4a')
 
     # ---------------------------------------------------------------- message pump + close
     def pump(self):
@@ -1172,8 +1142,7 @@ class Wizard(W.QMainWindow):
                 elif k == 'live': self.lshow(msg[1])
                 elif k in ('liveerr', 'fatal'): self.err("Scope problem", msg[1])
                 elif k == 'livedone':
-                    self.l_txt.setText("stopped")
-                    self.l_txt.setStyleSheet("font-size:30pt; font-weight:bold; color:#4a4a4a")
+                    self.lstate("stopped", '#4a4a4a')
                     self.buttons()
                 elif k == 'done':
                     self.setphase('idle'); self.log("— stopped —")
