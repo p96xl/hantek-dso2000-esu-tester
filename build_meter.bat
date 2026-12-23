@@ -5,7 +5,7 @@ REM Target PCs need nothing but the one-time Zadig driver step in README-ESU-Met
 REM Library pinned to a commit (no PyPI release; the git tags are years old). Bump deliberately.
 set LIB=https://github.com/Ho-Ro/Hantek6022API/archive/cf6a1032f1064397b98da6f297f7ba6f71b5fb78.zip
 
-python -m pip install numpy libusb1 pyinstaller "%LIB%"
+python -m pip install numpy libusb1 PySide6 pyinstaller "%LIB%"
 if errorlevel 1 (
     echo.
     echo FAILED: pip install did not complete.

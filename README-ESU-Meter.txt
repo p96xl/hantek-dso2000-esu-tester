@@ -1,5 +1,6 @@
 ESU METER  (esu_meter.exe, Hantek 6022BE)
 =========================================
+Full guide with pictures: docs/05-esu-meter.md (and docs/ESU-Tester-Guide.pdf).
 
 USING IT
 1. Plug in the Hantek 6022BE. Double-click esu_meter.exe.

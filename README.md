@@ -27,6 +27,9 @@ What it hands back — [a sample report](refs/examples/example-report.pdf) (made
 
 *Page 1 grades every point; page 2 puts every mode on one chart. Coag 70 fails on purpose.*
 
+> **Technicians: read the [Guide](docs/README.md)** — setup, making a profile, running a test,
+> and a troubleshooting table for every common hookup mistake. Printable: [docs/ESU-Tester-Guide.pdf](docs/ESU-Tester-Guide.pdf).
+
 ## Who this is for
 
 - **A biomed tech running the test.** Double-click an exe, open the machine's profile, follow the
@@ -34,8 +37,8 @@ What it hands back — [a sample report](refs/examples/example-report.pdf) (made
 - **A biomed engineer who wants their own.** The whole rig is three parts and the wiring is
   [documented below](#the-rig). The scope SCPI quirks are written down so you don't
   rediscover them.
-- **An engineer reading the code.** One ~2,900-line Python file, standard library plus numpy and
-  matplotlib, no framework. `python esu_test.py --demo` self-tests the math with no hardware.
+- **An engineer reading the code.** `esu_test.py` (all the measurement) + `esu_wizard.py` (the Qt window), numpy and
+  matplotlib, PySide6. `python esu_test.py --demo` self-tests the math with no hardware.
 
 ## What it does
 
@@ -492,12 +495,12 @@ Sweep `--load` and watch `P (mean v·i)` climb toward the dial; the peak is the 
 
 ## The calibration wizard (for techs)
 
-Double-click the exe. Three tabs, no command line.
+Double-click the exe. A big toolbar (Open profile · Save profile · START · STOP · Re-read row · Re-run mode · Force re-arm · Save report · Probe comp · Help) over four tabs, no command line. The window is Qt (PySide6) and lives in `esu_wizard.py`; every measurement it makes is a function in `esu_test.py`. **START** checks the inputs and shows a hookup checklist before it touches the scope; a hookup warning (backwards coil, swapped channels, wrong load) shows in a yellow strip under the banner. Step-by-step for techs: [docs/03-running-a-test.md](docs/03-running-a-test.md).
 
 ### Tab 1 — Machine profile
 A profile is just a `<machine>.csv` — the **same format** `--compare` and `--watch --ref` already read. Build one once per machine model, keep it anywhere (a shared drive works), reuse it forever. Nothing is bundled in the exe.
 
-1. **Open…** → pick a profile file, or start empty. The dialog remembers the last folder.
+1. **Open profile** → pick a profile file, or start empty. The dialog remembers the last folder.
 2. **Add a mode**: name it, give the setting range and step (e.g. `10 to 120 step 10`), give the load. Ellman Dento-Surg is four calls: `cut 0–10 @500Ω`, `cutcoag 0–10`, `coag 0–10`, `fulg 0–6`. A Force FX-C would be the same at `300Ω`.
 3. Pick the **spec style your manual uses** — the wizard takes either:
    - **min – max** (Ellman prints "25 – 37 W")
@@ -505,10 +508,10 @@ A profile is just a `<machine>.csv` — the **same format** `--compare` and `--w
 
    Both store the identical band, so the same machine grades the same either way — asserted in `--demo`. Flip the radio button to *read back* a table in the other style.
 4. Select the row(s) a spec applies to, type the numbers, **Apply**. The two fields follow the style (Min/Max or Nominal/± %); leave a field blank to keep that value, e.g. only ± % to change the tolerance on a run of rows.
-5. **Save…** → choose where. A shared drive keeps one copy per machine model for the whole bench.
+5. **Save profile** → choose where. A shared drive keeps one copy per machine model for the whole bench.
 
 ### Tab 2 — Run
-Fill S/N, coil turns, tap multiplier. Leave **Envelope** ticked for anything but pure cut.
+Fill S/N (required), coil turns, tap multiplier. Direct vs envelope comes from the profile, not from this tab.
 
 **Start** arms the fire-detector (~8 s of silence to baseline — *do not fire*). Then it is hands-free, and the **banner tells you what to do with the pedal by colour** — readable from the other table:
 
@@ -524,10 +527,10 @@ Under that, in the biggest type on the screen: **CUT · LEVEL 3**, and the expec
 - The row fills in with measured watts and **PASS/FAIL vs the profile**, green or red, and it aims at the next point on its own — **downward from the point you just took**, never back to the top. Green rows are stepped over; unread and red ones are not. So to test only `cut`, ReRead its first row and it walks that mode instead of snapping back to row 0 after every burst.
 - Once nothing below wants a burst it wraps, and the **wrap looks for unread rows only**. A red row is re-offered on the way down, but a genuinely out-of-spec point can never become the permanent target and trap the run on itself. A `direct` row that turns out to have straddled an envelope goes **amber, ⚠ MODULATED — re-read as envelope** instead of green or red — that number was one slice of a burst, so neither verdict would have meant anything.
 - If the profile's `wiring` column is filled in, the banner carries it, and flips to **⚠ CHANGE THE LEADS** the moment it differs from the row above — so re-plugging bipolar → monopolar is prompted, not remembered.
-- **ReRead selected** → clears that row, aims back at it, **and re-ranges the scope for it immediately**. Jump from setting 9 back to setting 2 and the vertical scale follows before you touch the footswitch, rather than staying on setting 9's range until the next burst.
-- **Re-run whole mode** → clears every row of that mode and starts it over.
+- **Re-read row** → clears that row, aims back at it, **and re-ranges the scope for it immediately**. Jump from setting 9 back to setting 2 and the vertical scale follows before you touch the footswitch, rather than staying on setting 9's range until the next burst.
+- **Re-run mode** → clears every row of that mode and starts it over.
 - **Force re-arm** → escape hatch if it thinks the pedal is still down when it isn't.
-- **Save results…** → a file dialog (remembers the last folder), default `<machine>_<sn>_results.pdf`: the graded table (spaced, gap between modes) with the measured-vs-spec chart after it — each mode its own marker shape, fill and line dash, so it reads on a black-and-white printout. Pick *CSV* in the type box for raw data instead. The table's mode column is sized from the data,
+- **Save report** → a file dialog (remembers the last folder), default `<machine>_<sn>_results.pdf`: the graded table (spaced, gap between modes) with the measured-vs-spec chart after it — each mode its own marker shape, fill and line dash, so it reads on a black-and-white printout. Pick *CSV* in the type box for raw data instead. The table's mode column is sized from the data,
 so a long name (`bipolar, effect 8`) shifts the header with it instead of sliding the numbers out
 from under it.
 

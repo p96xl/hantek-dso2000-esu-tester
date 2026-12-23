@@ -29,6 +29,13 @@ if errorlevel 1 (
     exit /b 1
 )
 
+python esu_test.py --demo
+if errorlevel 1 (
+    echo.
+    echo FAILED: the --demo self-test. Do not ship this build.
+    exit /b 1
+)
+
 REM Delete the old exe FIRST, so a failed build cannot leave the previous one sitting there
 REM looking like a fresh result. That is exactly what used to happen: without --noconfirm,
 REM PyInstaller prompts "output directory ... will be REMOVED! Continue? (y/N)" whenever dist\
@@ -40,7 +47,7 @@ REM --windowed  = no background console when techs double-click the wizard.
 REM (CLI text modes like --calcheck/--list still run, but print nowhere on the exe; run those from `python esu_test.py`.)
 python -m PyInstaller --noconfirm --clean --onefile --windowed ^
   --collect-all pyvisa --collect-all pyvisa_py --collect-all usb ^
-  --collect-all PyHT6022 --collect-all usb1 --hidden-import esu_meter ^
+  --collect-all PyHT6022 --collect-all usb1 --hidden-import esu_meter --hidden-import esu_wizard ^
   --add-binary "libusb-1.0.dll;." ^
   esu_test.py
 if errorlevel 1 (
