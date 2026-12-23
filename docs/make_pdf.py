@@ -12,7 +12,7 @@ import markdown
 
 HERE = pathlib.Path(__file__).resolve().parent
 PARTS = ['README.md', '01-setup.md', '02-reference-files.md', '03-running-a-test.md',
-         '04-troubleshooting.md', '05-esu-meter.md', '06-maintainers.md']
+         '04-troubleshooting.md', '05-live-meter.md', '06-maintainers.md']
 BROWSERS = [r'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe',
             r'C:\Program Files\Microsoft\Edge\Application\msedge.exe',
             r'C:\Program Files\Google\Chrome\Application\chrome.exe',

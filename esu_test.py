@@ -224,6 +224,22 @@ def live_band(w, band):
     return 'LOW' if w < band[0] else 'HIGH' if w > band[1] else 'OK'
 
 
+def hookup(w, vrms, irms, load):
+    """One plain sentence when a live reading says the HOOKUP is wrong, else ''. A resistive load
+    makes V/I equal the load and v*i positive; nothing else does. Judged only with both channels
+    showing signal (irms > 0) and a load typed in."""
+    if not (irms and vrms and load and load == load):
+        return ''
+    if w < -0.3 * vrms * irms:
+        return ('CURRENT IS BACKWARDS: turn the Pearson coil around, or the HV probe tip and ground '
+                'clip are swapped. Power shown is sign-corrected; fix the hookup anyway.')
+    z = vrms / irms
+    if abs(z / load - 1) > 0.25:
+        return (f"V/I = {z:.0f} Ω but Load says {load:g} Ω. Check: CH1/CH2 swapped? CH1 probe ratio = the "
+                f"probe? Coil turns = real passes? Load box = the load bank setting?")
+    return ''
+
+
 # Finest V/div the live view will ever use, and where it starts. Idle noise at these reads well
 # under LIVE_MIN_CODES, so "no output" stays no output. CH1 = HV probe volts (after the scope's
 # probe ratio), CH2 = Pearson volts (0.01 V/div = 33 mA/div at 3 turns). Calibration knobs.
@@ -274,6 +290,7 @@ def live_read(scope, st, turns, band=None):
     import numpy as np, time
     got = {}
     ch, dt = capture(scope, acq='NORMal', cal_out=got)
+    st['dt'] = dt
     # The scope's own scale/offset, not what we asked for: it clamps both at its range limits,
     # and judging clipping against a V/div it never applied would be wrong.
     sc, offs = {c: got[c][0] for c in got}, {c: got[c][1] for c in got}
@@ -297,6 +314,7 @@ def live_read(scope, st, turns, band=None):
         railed = rail[1] or rail[2]
         # Ohms only when BOTH channels carry signal: V over a CH2 that is just noise (~2 mA) is
         # hundreds of kilohms of nothing. Open output, or the lead isn't through the Pearson.
+        r.update(freq=dom_freq(v if has[1] else i, dt), crest=float(np.max(np.abs(v))) / vrms if vrms else float('nan'))
         r.update(w=w, vrms=vrms, irms=irms, ohm=vrms / irms if has[1] and has[2] else float('nan'), railed=railed,
                  trend=live_trend(w, st['last']), grade=live_band(w, band))
         st['last'] = None if railed else w
@@ -348,6 +366,8 @@ def live_read_6022(sc, st, turns, band=None):
     if r['on']:
         v, a = s1['v'], s2['v']
         w, railed = float(np.mean(v * a)), s1['clipped'] or s2['clipped']
+        src = s1 if s1['keyed'] else s2
+        r.update(freq=src['freq'], crest=s1['crest'] if s1['keyed'] else float('nan'))
         r.update(w=w, vrms=s1['rms'], irms=s2['rms'], railed=railed,
                  ohm=s1['rms'] / s2['rms'] if s1['keyed'] and s2['keyed'] and s2['rms'] else float('nan'),
                  trend=live_trend(w, st['last']), grade=live_band(w, band))
@@ -1585,78 +1605,6 @@ def save_profile(path, model, rows, style='pm'):
     return path
 
 
-# ---- converting an OEM spec from its own test load to a load you can actually build ----
-# An ESU is not a fixed source: what it delivers into 100 ohm when the manual specified 75 ohm
-# depends on how that generator regulates, which is a per-machine fact. So every model here is
-# named, the wizard shows all of them side by side, and the tech picks one -- the tool never
-# quietly guesses. The manual's own power-vs-load diagram ('curve') is the only rigorous one.
-LOAD_MODELS = [
-    ('regulated', 'power-regulated: same watts at both loads',
-     'Most modern generators hold power flat over a load range. Check the manual has a flat '
-     'power-vs-load diagram across BOTH loads before trusting this.'),
-    ('curve', "manual's power-vs-load diagram (enter points)",
-     'The rigorous one: read a few R:W points off the diagram for this mode. Relative watts are '
-     'enough -- only the ratio between the two loads is used.'),
-    ('matched', 'matched source: P = 4·Rs·R/(Rs+R)²',
-     "Assumes the generator's source impedance equals the load the spec was written for, i.e. the "
-     'spec load is the design match point. Mild correction for a small load change.'),
-    ('voltage', 'voltage source: P = 1/R',
-     'The voltage-limited region (low settings on many units). Biggest correction of the four.'),
-    ('current', 'current source: P = R',
-     'The current-limited region.'),
-]
-
-
-def parse_curve(text):
-    """'50:80 75:100 100:95' (ohms:watts off the manual's diagram) -> ([R], [W]), R ascending."""
-    pts = []
-    for tok in text.replace(',', ' ').split():
-        r, _, w = tok.partition(':')
-        if not w:
-            raise ValueError(f"'{tok}' is not R:W")
-        pts.append((float(r), float(w)))
-    if len(pts) < 2:
-        raise ValueError('need at least two R:W points')
-    pts.sort()
-    return [p[0] for p in pts], [p[1] for p in pts]
-
-
-def load_factor(model, rs, r, curve=None):
-    """Multiply an expected-watts spec written for load `rs` by this to get it at load `r`."""
-    if rs <= 0 or r <= 0:
-        raise ValueError('loads must be > 0 ohm')
-    if model == 'curve':
-        xs, ws = curve if curve else (None, None)
-        if not xs:
-            raise ValueError('enter the power-vs-load points first')
-        if not (xs[0] <= rs <= xs[-1] and xs[0] <= r <= xs[-1]):
-            raise ValueError(f'the curve only covers {xs[0]:g}-{xs[-1]:g} ohm; '
-                             f'it must cover both {rs:g} and {r:g}')
-        import numpy as np
-        w_rs = float(np.interp(rs, xs, ws))
-        if not w_rs:
-            raise ValueError(f'the curve reads 0 W at {rs:g} ohm')
-        return float(np.interp(r, xs, ws)) / w_rs
-    return {'regulated': 1.0,
-            'matched': 4 * rs * r / (rs + r) ** 2,
-            'voltage': rs / r,
-            'current': r / rs}[model]
-
-
-def convert_rows(rows, modes, target_r, model, curve=None):
-    """Copy of `rows` with the selected modes' spec restated at `target_r`. Tolerance is left
-    alone -- the model moves the expected value, it does not make the window wider."""
-    modes = {m.strip().lower() for m in modes}
-    out = []
-    for r in rows:
-        r = dict(r)
-        if r['mode'] in modes and r['load_ohm'] != target_r:
-            r['expected_W'] *= load_factor(model, r['load_ohm'], target_r, curve)
-            r['load_ohm'] = float(target_r)
-        out.append(r)
-    return out
-
-
 def setting_range(lo, hi, step):
     """Dial settings lo..hi every `step`, always ending ON hi — the top of the dial is a point
     worth testing even when the step does not land on it (0-125 by 10 -> ..., 120, 125)."""
@@ -2848,6 +2796,11 @@ def demo():
     assert live_trend(5, None) == '' and live_trend(6, 5) == 'UP' and live_trend(4, 5) == 'DOWN'
     assert live_trend(5.05, 5) == 'same'
     assert live_band(5, (16, 24)) == 'LOW' and live_band(20, (16, 24)) == 'OK' and live_band(30, (16, 24)) == 'HIGH'
+    # hookup check on a live reading: 100 Vrms, 0.2 A into 500 ohm = 20 W
+    assert hookup(20.0, 100.0, 0.2, 500.0) == ''                         # right: silent
+    assert 'BACKWARDS' in hookup(-20.0, 100.0, 0.2, 500.0)               # coil the wrong way round
+    assert 'V/I' in hookup(20.0 / 3, 100.0, 0.2 / 3, 500.0)              # turns / ratio / swap: V/I wrong
+    assert hookup(20.0, 100.0, 0.0, 500.0) == ''                         # no current: not judged
     _top, _xy = plot_points([None, 2.0, 4.0], 960, 440, (16, 24))
     assert abs(_top - 24 * 1.15) < 1e-9 and len(_xy) == 6 and _xy[1] == 400       # None plots at 0 W
     assert _xy[-2] == 952 and _xy[-1] < _xy[3] < _xy[1]                           # newest at the right
@@ -2933,34 +2886,6 @@ def demo():
     assert setting_range(10, 120, 10) == [float(x) for x in range(10, 121, 10)]
     assert setting_range(0, 125, 10)[-2:] == [120.0, 125.0] and setting_range(0, 10, 1) == [float(x) for x in range(11)]
     assert setting_range(0, 1, 0.1)[-1] == 1.0 and len(setting_range(0, 1, 0.1)) == 11   # no float drift
-    # ---- restating a spec at a load the bench can actually build ----
-    assert load_factor('regulated', 75, 100) == 1.0
-    assert load_factor('voltage', 75, 100) == 0.75 and load_factor('current', 75, 100) == 100 / 75
-    assert abs(load_factor('matched', 75, 100) - 4 * 75 * 100 / 175 ** 2) < 1e-12
-    assert load_factor('matched', 75, 75) == 1.0 and load_factor('voltage', 75, 75) == 1.0
-    for _m in ('regulated', 'voltage', 'current'):    # these round trip both ways
-        assert abs(load_factor(_m, 75, 100) * load_factor(_m, 100, 75) - 1) < 1e-12, _m
-    # 'matched' deliberately does NOT round trip: each direction assumes the load the spec was
-    # written for IS the match point, so moving away from it derates whichever way you go.
-    assert load_factor('matched', 75, 100) == load_factor('matched', 100, 75) < 1.0
-    assert parse_curve('50:80, 75:100 100:95') == ([50.0, 75.0, 100.0], [80.0, 100.0, 95.0])
-    assert abs(load_factor('curve', 75, 100, parse_curve('50:80 75:100 100:95')) - 0.95) < 1e-12
-    assert abs(load_factor('curve', 50, 100, parse_curve('50:80 100:95')) - 95 / 80) < 1e-12
-    for _bad, _args in ((ValueError, ('curve', 75, 300, parse_curve('50:80 100:95'))),   # extrapolation
-                        (ValueError, ('voltage', 75, 0, None)),
-                        (ValueError, ('curve', 75, 100, None))):
-        try:
-            load_factor(*_args)
-        except _bad:
-            pass
-        else:
-            raise AssertionError(f"load_factor{_args} should have raised")
-    _src = [{'mode': 'bipolar', 'setting': 10.0, 'load_ohm': 75.0, 'expected_W': 10.0, 'tol_pct': 15.0},
-            {'mode': 'cut', 'setting': 10.0, 'load_ohm': 500.0, 'expected_W': 40.0, 'tol_pct': 15.0}]
-    _cv = convert_rows(_src, ['bipolar'], 100, 'voltage')
-    assert _cv[0]['load_ohm'] == 100 and _cv[0]['expected_W'] == 7.5 and _cv[0]['tol_pct'] == 15.0
-    assert _cv[1] == _src[1], "an unselected mode must come through untouched"
-    assert _src[0]['expected_W'] == 10.0, "convert_rows must not mutate the source rows"
     assert profile_slug('Ellman Dento-Surg 90 FFP') == 'ellman-dento-surg-90-ffp'
     # and the profile must survive the round trip to disk that the wizard's Save/Open does
     import tempfile
@@ -3009,8 +2934,6 @@ def demo():
         _b = load_profile(_ep)[1]
         assert [r['envelope'] for r in _b] == [False, True], [r['envelope'] for r in _b]
         assert _b[0]['wiring'].endswith('BIPOLAR port') and 'REM' in _b[1]['wiring']
-        # and converting to another load must not drop either of them
-        assert convert_rows(_b, ['bipolar'], 100.0, 'regulated')[0]['wiring'] == _b[0]['wiring']
         # Aiming: the run must walk DOWN from where it is, not snap back to row 0.
         _rows = [{'mode': 'cut', 'setting': float(i), 'load_ohm': 500.0,
                   'expected_W': 10.0, 'tol_pct': 10.0, 'envelope': False} for i in range(5)]

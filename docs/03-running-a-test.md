@@ -96,6 +96,5 @@ To get the raw numbers for Excel, select **CSV data** in the file type box.
 | Tab | Use |
 |---|---|
 | 1. Machine profile | Make or change a profile. See [Reference files](02-reference-files.md). |
-| 3. Load convert | Change a spec to a load that your load bank can make. |
-| 4. Live | Watch the watts live while you turn the dial. No grading, no report. |
+| 3. Live meter | Watch watts, volts and amps live while you turn the dial. No grading, no report. See [Live meter](05-live-meter.md). |
 | Probe comp (toolbar) | 6022BE only. Adjust the HV probe on the scope's CAL output. Do this when you get a new probe, and if the three power numbers do not agree. |

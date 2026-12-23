@@ -12,7 +12,7 @@ REM not -- an `exit /b 1` written that way ends the script on a SUCCESSFUL step.
 
 REM `python -m PyInstaller`, not `pyinstaller`: the console script is not always on PATH even
 REM when the package is installed, and the bare name fails with a message that scrolls past.
-REM Hantek 6022BE support: same pinned library as build_meter.bat (no PyPI release). Bump both together.
+REM Hantek 6022BE support: library pinned to a commit (no PyPI release; the git tags are years old). Bump deliberately.
 set LIB6022=https://github.com/Ho-Ro/Hantek6022API/archive/cf6a1032f1064397b98da6f297f7ba6f71b5fb78.zip
 python -m pip install -r requirements.txt libusb-package pyinstaller libusb1 "%LIB6022%"
 if errorlevel 1 (
@@ -35,6 +35,12 @@ if errorlevel 1 (
     echo FAILED: the --demo self-test. Do not ship this build.
     exit /b 1
 )
+python esu_meter.py
+if errorlevel 1 (
+    echo.
+    echo FAILED: the 6022BE self-test ^(esu_meter.py^). Do not ship this build.
+    exit /b 1
+)
 
 REM Delete the old exe FIRST, so a failed build cannot leave the previous one sitting there
 REM looking like a fresh result. That is exactly what used to happen: without --noconfirm,
@@ -48,7 +54,7 @@ REM (CLI text modes like --calcheck/--list still run, but print nowhere on the e
 python -m PyInstaller --noconfirm --clean --onefile --windowed ^
   --collect-all pyvisa --collect-all pyvisa_py --collect-all usb ^
   --collect-all PyHT6022 --collect-all usb1 --hidden-import esu_meter --hidden-import esu_wizard ^
-  --add-binary "libusb-1.0.dll;." ^
+  --add-binary "libusb-1.0.dll;." --add-data "docs\ESU-Tester-Guide.pdf;docs" ^
   esu_test.py
 if errorlevel 1 (
     echo.

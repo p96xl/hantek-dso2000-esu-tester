@@ -5,7 +5,7 @@ Do this one time on each PC. After that, go to [Run a test](03-running-a-test.md
 ## 1.1 Get the programs
 
 1. Go to the **Releases** page of this repository on GitHub.
-2. Download `esu_test.exe`. If you use a 6022BE, also download `esu_meter.exe`.
+2. Download `esu_test.exe`.
 3. Put the files in a folder that you can find again (for example `Documents\ESU`).
 
 You do not need to install Python. Everything is in the exe.
@@ -32,9 +32,11 @@ The 6022BE shows up as **two** different USB devices. Each one needs the driver.
 1. Connect the 6022BE to the PC.
 2. Start Zadig. Click **Options**, then **List All Devices**.
 3. Select the device with USB ID **04B4 6022**. Set the driver to **WinUSB**. Click **Install Driver**.
-4. Start `esu_meter.exe`. It loads firmware into the scope. Then it shows "Windows will not let us open it". This is correct.
+4. Start `esu_test.exe`. On tab **2. Run**, set **Scope** to **Hantek 6022BE**.
+    Go to tab **3. Live meter**. Click **Start live view**.
+    It loads firmware into the scope. Then a red box says "No Windows driver for the scope". This is correct.
 5. Go back to Zadig. Select **DSO-6022BE** (USB ID **04B5 6022**). Set **WinUSB**. Click **Install Driver**.
-6. Close `esu_meter.exe`. Start it again. The top bar must go green: "Scope connected".
+6. Click **Start live view** again. The text must change to "no output — key the ESU".
 
 > **NOTE:** If you use PulseView, it loads different firmware. After PulseView, disconnect the
 > 6022BE and connect it again before you use these programs.
@@ -57,8 +59,8 @@ The 6022BE has no probe menu. Select the probe in the program (see [Run a test](
 
 1. Start `esu_test.exe`.
 2. On tab **2. Run**, select the **Scope**.
-3. Go to tab **4. Live**. Click **Start live view**.
-4. The big text must change from "connecting…" to "no output". This means the PC sees the scope.
+3. Go to tab **3. Live meter**. Click **Start live view**.
+4. The big text must change from "connecting…" to "no output — key the ESU". This means the PC sees the scope.
 5. Click **Stop**.
 
 If you see a red error box, go to [Troubleshooting](04-troubleshooting.md), section 4.1.

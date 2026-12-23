@@ -1,13 +1,13 @@
-"""ESU Meter -- Hantek 6022BE live ESU output readout for techs. Double-click, plug in the scope, key the ESU.
+"""Hantek 6022BE support for esu_test.py: USB driver wrapper (Scope), channel maths, probe calibration.
+The live readout that used to be this file's own window (esu_meter.exe) is now the wizard's Live tab.
 
 CH1 = voltage (HV probe), CH2 = current (Pearson coil). Shows Vrms / Vpp / frequency / crest / Irms and
 power three ways into the load. Firmware: Hantek6022API FW0210, uploaded on every connect (the scope has
 no permanent firmware storage). Calibration: the offsets/gains in the scope's EEPROM (calibrate_6022 -e).
 
-  python esu_meter.py             # the window
-  python esu_meter.py --selftest  # maths check, no scope needed
+  python esu_meter.py             # maths self-check, no scope needed
 """
-import csv, json, queue, sys, threading, time
+import json, time
 from datetime import datetime
 from pathlib import Path
 import numpy as np
@@ -23,7 +23,6 @@ NO_DRIVER = ('No Windows driver for the scope (USB ID %s, shows as "%s"). One-ti
              'Zadig > Options > List All Devices > pick it > WinUSB > Install Driver. Then reopen this program.')
 IN_USE = ('The scope is in use by another program - close ESU Test / ESU Meter / OpenHantek, '
           'then it reconnects by itself.')
-PREFS = Path.home() / '.esu_meter.json'
 # 6022 voltage-channel calibration, shared by ESU Test (Run + Live) and ESU Meter, one factor per probe
 # ratio. Made by ESU Test > Run > "Probe comp": the probe on the 6022's CAL square, corner vs flat top
 # (trim the probe to 0%, or save the remaining error). Why: an HV probe compensated on another scope sits
@@ -48,7 +47,6 @@ def save_vcal(probe, k, note):
         d = {}
     d[str(float(probe))] = dict(k=k, note=note, date=datetime.now().isoformat(timespec='seconds'))
     CAL_FILE.write_text(json.dumps(d, indent=1))
-OUT_DIR = Path.home() / 'Documents' / 'ESU Meter'
 
 
 def chan_stats(raw, volts, fs, freq=True):
@@ -158,234 +156,10 @@ class Scope:
             pass
 
 
-def worker(get_cfg, out, stop):
-    scope, g1, g2 = None, 1, 1
-    while not stop.is_set():
-        try:
-            if scope is None:
-                scope = Scope(lambda m: out.put(('status', m)))
-                out.put(('status', 'Scope connected - key the ESU'))
-            cfg = get_cfg()
-            use_v, use_i = cfg['vprobe'] > 0, cfg['coil'] > 0
-            if not (use_v or use_i):
-                out.put(('status', 'Both channels are Off'))
-                time.sleep(0.5)
-                continue
-            nch = 2 if use_i else 1
-            r1, r2, fs = scope.grab(nch, g1, g2)
-            v = i = s1 = s2 = None
-            ranging = False
-            if use_v:
-                s1 = chan_stats(r1, scope.volts(r1, g1, 1) * cfg['vprobe'], fs)
-                v = s1['v']
-                n = next_gain(g1, s1); ranging |= n != g1; g1 = n
-            if use_i:
-                s2 = chan_stats(r2, scope.volts(r2, g2, 2) / (cfg['coil'] * cfg['turns']), fs)
-                i = s2['v']
-                n = next_gain(g2, s2); ranging |= n != g2; g2 = n
-            out.put(('data', dict(v=s1, i=s2, p=powers(v, i, cfg['load']), ranging=ranging,
-                                  keyed=any(s and s['keyed'] for s in (s1, s2)))))
-        except Exception as e:      # unplugged, driver, USB hiccup: drop the handle and retry
-            if scope:
-                scope.close()
-            scope = None
-            out.put(('status', str(e) or type(e).__name__))
-            time.sleep(1.0)
-    if scope:
-        scope.close()
-
-
 def fmt(x, spec, unit):
     """Fixed unit + fixed decimals, padded: digits and decimal points stay put as values change."""
     w = len(spec % 0.0)
     return '%s %-3s' % (('—'.rjust(w)) if x is None or x != x else spec % x, unit)
-
-
-def hookup(p, s1, s2, load):
-    """One plain sentence when the readings say the HOOKUP is wrong, else ''. Only judged with both
-    channels showing signal: a resistive load makes V/I = the load and V·I positive, nothing else does."""
-    if not (s1 and s2 and s1['keyed'] and s2['keyed'] and s2['rms'] and load == load):
-        return ''
-    if p.get('P = V·I', 0) < -0.3 * (p['P = V²/R'] * p['P = I²·R']) ** 0.5:
-        return ('CURRENT IS BACKWARDS: turn the Pearson coil around, or the HV probe tip and ground '
-                'clip are swapped. Power shown is sign-corrected; fix the hookup anyway.')
-    z = s1['rms'] / s2['rms']
-    if abs(z / load - 1) > 0.25:
-        return ('V/I = %.0f Ohm but Load says %.0f Ohm. Check: CH1/CH2 swapped? CH1 probe setting = the '
-                'probe? Coil turns = real passes? Load box = the load bank?' % (z, load))
-    return ''
-
-
-def gui():
-    """The window (Qt / PySide6). Big numbers, one big Save button, a yellow strip when the hookup looks wrong."""
-    from PySide6 import QtCore, QtWidgets as W
-    try:
-        prefs = json.loads(PREFS.read_text())
-    except Exception:
-        prefs = {}
-    app = W.QApplication.instance() or W.QApplication([])
-    app.setStyleSheet("* { font-size: 12pt; } QPushButton { min-height: 52px; padding: 4px 18px; "
-                      "font-size: 14pt; font-weight: bold; }")
-    win = W.QWidget()
-    win.setWindowTitle('ESU Meter')
-    win.setMinimumWidth(640)
-    lay = W.QVBoxLayout(win)
-
-    status = W.QLabel('Starting...')
-    status.setStyleSheet('font-size:15pt; padding:8px; background:#ddd')
-    lay.addWidget(status)
-    warn = W.QLabel('')
-    warn.setWordWrap(True)
-    warn.setStyleSheet('background:#ffd24a; color:#3a2a00; font-size:13pt; font-weight:bold; padding:8px')
-    warn.hide()
-    lay.addWidget(warn)
-
-    setup = W.QGridLayout()
-    vp, co = W.QComboBox(), W.QComboBox()
-    vp.addItems(list(VPROBES)); vp.setCurrentText(prefs.get('vprobe', 'HV probe 1000:1'))
-    co.addItems(list(COILS)); co.setCurrentText(prefs.get('coil', 'Pearson 0.1 V/A (1 MOhm)'))
-    turns = W.QSpinBox(); turns.setRange(1, 10); turns.setValue(int(prefs.get('turns', 1) or 1))
-    load = W.QLineEdit(str(prefs.get('load', '500'))); load.setMaximumWidth(100)
-    for r, (lab, w, tip) in enumerate((
-            ('CH1 voltage', vp, 'The probe on CH1. Must match the ratio printed on the HV probe.'),
-            ('CH2 current', co, 'The Pearson coil on CH2.'),
-            ('Coil turns', turns, 'How many times the ESU lead passes THROUGH the coil.'),
-            ('Load (Ohm)', load, 'The load bank setting, in ohms.'))):
-        l = W.QLabel(lab); l.setToolTip(tip); w.setToolTip(tip)
-        setup.addWidget(l, r // 2, (r % 2) * 2)
-        setup.addWidget(w, r // 2, (r % 2) * 2 + 1)
-    lay.addLayout(setup)
-
-    grid = W.QGridLayout()
-    names = ['Power', 'V rms', 'I rms', 'V peak-peak', 'Frequency', 'Crest factor']
-    vals = {}
-    for r, n in enumerate(names):
-        grid.addWidget(W.QLabel(n), r, 0)
-        vals[n] = W.QLabel('—')
-        vals[n].setAlignment(QtCore.Qt.AlignRight)
-        vals[n].setStyleSheet('font-family:Consolas,monospace; font-size:28pt; font-weight:bold')   # no jitter
-        grid.addWidget(vals[n], r, 1)
-    lay.addLayout(grid)
-    other = W.QLabel('')
-    other.setStyleSheet('font-family:Consolas,monospace; color:#555')
-    lay.addWidget(other)
-
-    held = W.QLabel('')
-    held.setStyleSheet('font-size:14pt')
-    lay.addWidget(held)
-    bar = W.QHBoxLayout()
-    bar.addWidget(W.QLabel('Note (mode / setting / SN):'))
-    note = W.QLineEdit()
-    bar.addWidget(note, 1)
-    b_save = W.QPushButton('Save reading')
-    bar.addWidget(b_save)
-    lay.addLayout(bar)
-
-    def cfg():
-        try:
-            ld = float(load.text())
-        except ValueError:
-            ld = 0.0
-        pv = VPROBES.get(vp.currentText(), 0.0)
-        return dict(vprobe=pv * vcal(pv), coil=COILS.get(co.currentText(), 0.0), turns=turns.value(),
-                    load=ld if ld > 0 else float('nan'))
-
-    state = dict(last=None, when=0.0)
-
-    def setstatus(text, bg):
-        status.setText(text)
-        status.setStyleSheet('font-size:15pt; padding:8px; background:%s' % bg)
-
-    def show(d):
-        p = d['p']
-        main = p.get('P = V·I', p.get('P = V²/R', p.get('P = I²·R')))
-        h = hookup(p, d['v'], d['i'], cfg()['load'])
-        if 'BACKWARDS' in h:
-            main = -main               # same as esu_test.metrics: the size is right, the sign is the hookup
-        s1, s2 = d['v'] or {}, d['i'] or {}
-        src = s1 or s2
-        vals['Power'].setText(fmt(main, '%8.1f', 'W'))
-        vals['V rms'].setText(fmt(s1.get('rms'), '%8.1f', 'V'))
-        vals['I rms'].setText(fmt(s2.get('rms'), '%8.3f', 'A'))
-        vals['V peak-peak'].setText(fmt(s1.get('pp'), '%8.0f', 'V'))
-        vals['Frequency'].setText(fmt(src.get('freq') / 1e3 if src else None, '%8.1f', 'kHz'))
-        vals['Crest factor'].setText(fmt(src.get('crest'), '%8.2f', ''))
-        other.setText('   '.join('%s: %s' % (k, fmt(x, '%6.1f', 'W')) for k, x in p.items()))
-        warn.setText('⚠  ' + h)
-        warn.setVisible(bool(h))
-
-    def poll():
-        try:
-            while True:
-                kind, x = q.get_nowait()
-                if kind == 'status':
-                    setstatus(x, '#bbf7d0' if 'connected' in x else '#fde68a')
-                    continue
-                clipped = any(s and s['clipped'] for s in (x['v'], x['i']))
-                if x['keyed'] and not x['ranging'] and not clipped:
-                    state.update(last=x, when=time.time())
-                    show(x)
-                    held.setText('LIVE'); held.setStyleSheet('font-size:14pt; color:#15803d; font-weight:bold')
-                    setstatus('Reading', '#bbf7d0')
-                elif x['keyed']:
-                    setstatus('Clipped - adjusting range...' if clipped else 'Adjusting range...', '#fde68a')
-                else:
-                    if state['last']:
-                        held.setText('HELD - last activation %d s ago' % (time.time() - state['when']))
-                        held.setStyleSheet('font-size:14pt; color:#b45309; font-weight:bold')
-                    setstatus('Waiting for activation (key the ESU)', '#e5e7eb')
-        except queue.Empty:
-            pass
-
-    def save():
-        d = state['last']
-        if not d:
-            W.QMessageBox.information(win, 'ESU Meter', 'Nothing to save yet - key the ESU first.')
-            return
-        OUT_DIR.mkdir(parents=True, exist_ok=True)
-        f = OUT_DIR / 'readings.csv'
-        s1, s2, c = d['v'] or {}, d['i'] or {}, cfg()
-        row = {'time': datetime.fromtimestamp(state['when']).isoformat(timespec='seconds'), 'note': note.text(),
-               'load_ohm': c['load'], 'Vrms': s1.get('rms'), 'Vpp': s1.get('pp'), 'Irms': s2.get('rms'),
-               'freq_Hz': (s1 or s2).get('freq'), 'crest': (s1 or s2).get('crest'),
-               **{k: d['p'].get(k) for k in ('P = V²/R', 'P = I²·R', 'P = V·I')}}
-        new = not f.exists()
-        try:
-            with open(f, 'a', newline='', encoding='utf-8-sig') as fh:
-                w = csv.DictWriter(fh, fieldnames=list(row))
-                if new:
-                    w.writeheader()
-                w.writerow(row)
-        except PermissionError:
-            W.QMessageBox.critical(win, 'ESU Meter', 'Could not write %s - is it open in Excel? Close it, then Save again.' % f)
-            return
-        held.setText('Saved to %s' % f); held.setStyleSheet('font-size:14pt; color:#1d4ed8')
-
-    b_save.clicked.connect(save)
-    q, stop = queue.Queue(), threading.Event()
-    lock = threading.Lock()
-    cur = [cfg()]
-
-    def refresh_cfg():                 # widgets may only be read on the GUI thread
-        with lock:
-            cur[0] = cfg()
-
-    def get_cfg():
-        with lock:
-            return dict(cur[0])
-
-    t1 = QtCore.QTimer(win, timeout=refresh_cfg, interval=250); t1.start()
-    t2 = QtCore.QTimer(win, timeout=poll, interval=100); t2.start()
-    threading.Thread(target=worker, args=(get_cfg, q, stop), daemon=True).start()
-    win.show()
-    app.exec()
-    try:
-        PREFS.write_text(json.dumps(dict(vprobe=vp.currentText(), coil=co.currentText(), turns=turns.value(),
-                                         load=load.text())))
-    except Exception:
-        pass
-    stop.set()
-    time.sleep(0.3)
 
 
 def selftest():
@@ -404,13 +178,9 @@ def selftest():
     assert next_gain(1, dict(clipped=False, pp_codes=40)) == 2       # small signal -> more sensitive
     assert next_gain(2, dict(clipped=True, pp_codes=255)) == 1
     assert next_gain(1, dict(clipped=False, pp_codes=200)) == 1      # would clip at x2: stay
-    v, i, si = s['v'], s['v'] / R, dict(s, rms=s['rms'] / R)
-    assert hookup(powers(v, i, R), s, si, R) == ''                    # correct hookup: silent
-    assert 'BACKWARDS' in hookup(powers(v, -i, R), s, si, R)           # coil the wrong way round
-    assert 'V/I' in hookup(powers(v, i / 3, R), s, dict(si, rms=si['rms'] / 3), R)   # turns/ratio/swap
     assert fmt(3.14159, '%8.1f', 'W') == '     3.1 W  ' and len(fmt(None, '%8.1f', 'W')) == len(fmt(1234.5, '%8.1f', 'W'))
     print('selftest OK')
 
 
 if __name__ == '__main__':
-    selftest() if '--selftest' in sys.argv else gui()
+    selftest()
